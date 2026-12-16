@@ -47,8 +47,36 @@ WEBHOOK_CONFIG = [
         "topic": "app/scopes_update",
         "address": "{app_url}/api/webhooks/app/scopes_update",
         "format": "json"
+    },
+    # Uninstall: deactivate the store and clear its (now revoked) token
+    # immediately rather than waiting 48h for shop/redact.
+    {
+        "topic": "app/uninstalled",
+        "address": "{app_url}/api/webhooks/app/uninstalled",
+        "format": "json"
     }
 ]
+
+
+def resolve_app_url() -> str:
+    """Public base URL webhooks are registered against.
+
+    APP_URL is declared on Settings with a None default, so the attribute
+    always exists and `getattr(settings, 'APP_URL', fallback)` returned None —
+    registering addresses like "None/api/webhooks/products/update". Fall back
+    on falsiness, not on attribute absence. The fallback only works when the
+    OAuth redirect is served by this app (".../api/..."); otherwise refuse
+    loudly rather than register webhooks at a URL that isn't ours.
+    """
+    if settings.APP_URL:
+        return settings.APP_URL.rstrip('/')
+    redirect = settings.OAUTH_REDIRECT_URL
+    if '/api/' not in redirect:
+        raise ValueError(
+            "APP_URL is not set and OAUTH_REDIRECT_URL has no '/api/' path to derive it from; "
+            "set APP_URL to this service's public base URL"
+        )
+    return redirect.rsplit('/api/', 1)[0].rstrip('/')
 
 
 # Order webhooks — only subscribed for merchants who've actually granted
@@ -102,7 +130,7 @@ async def register_webhooks(shop_domain: str, access_token: str, db: Session, me
     tenant_id = store.merchant_id  # VARCHAR merchant identifier
 
     # Get the app URL from settings
-    app_url = getattr(settings, 'APP_URL', settings.OAUTH_REDIRECT_URL.rsplit('/api/', 1)[0])
+    app_url = resolve_app_url()
 
     # Build the full topic list: always-on webhooks + order webhooks if the
     # merchant has granted read_orders. Order topics require the scope at
