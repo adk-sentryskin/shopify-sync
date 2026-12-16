@@ -6,7 +6,7 @@ application_url = "https://shopify-sync-579388332064.us-central1.run.app/"
 embedded = false
 
 [webhooks]
-api_version = "2025-10"
+api_version = "2026-10"
 
 [[webhooks.subscriptions]]
 compliance_topics = ["customers/data_request", "customers/redact", "shop/redact"]
