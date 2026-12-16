@@ -6,21 +6,23 @@ Admin API access token (created in Shopify Admin > Settings > Apps > Develop app
 No OAuth dance required — the merchant pastes their token and we pull everything.
 """
 
+import logging
 import re
-from fastapi import APIRouter, Depends, HTTPException, BackgroundTasks
-from sqlalchemy.orm import Session
-from pydantic import BaseModel, Field, field_validator
 from typing import Optional
+
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
+from pydantic import BaseModel, Field, field_validator
+from sqlalchemy.orm import Session
+
 from app.config import settings
 from app.database import get_db
 from app.models import ShopifyStore
-from app.services.shopify_oauth import ShopifyOAuth
 from app.services.order_persistence import backfill_attributed_orders
 from app.services.product_sync import fetch_all_products_from_shopify
+from app.services.shopify_oauth import ShopifyOAuth
+from app.services.shopify_tokens import TOKEN_SOURCE_CUSTOM_APP, clear_tokens
 from app.services.webhook_manager import register_webhooks
 from app.utils.helpers import has_scope, sanitize_shop_domain
-import logging
-import re
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/custom-app", tags=["Custom App"])
@@ -124,7 +126,10 @@ async def connect_custom_app(
     if merchant:
         merchant.merchant_id = data.merchant_id
         merchant.shop_domain = shop_domain
+        clear_tokens(merchant)
         merchant.access_token = access_token
+        merchant.token_source = TOKEN_SOURCE_CUSTOM_APP
+        merchant.needs_reauth = 0
         merchant.scope = granted_scopes
         merchant.is_active = 1
     else:
@@ -132,7 +137,10 @@ async def connect_custom_app(
             merchant_id=data.merchant_id,
             shop_domain=shop_domain,
         )
+        clear_tokens(merchant)
         merchant.access_token = access_token
+        merchant.token_source = TOKEN_SOURCE_CUSTOM_APP
+        merchant.needs_reauth = 0
         merchant.scope = granted_scopes
         merchant.is_active = 1
         db.add(merchant)

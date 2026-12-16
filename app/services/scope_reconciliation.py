@@ -30,6 +30,7 @@ from sqlalchemy.orm import Session
 from app.models import ShopifyStore
 from app.services.order_attribution import REQUIRED_SCOPE
 from app.services.shopify_oauth import ShopifyOAuth
+from app.services.shopify_tokens import aget_store_access_token, has_stored_token
 from app.utils.helpers import has_scope, parse_scopes
 
 logger = logging.getLogger(__name__)
@@ -45,11 +46,11 @@ async def reconcile_scopes_from_shopify(db: Session, store: ShopifyStore) -> Tup
     the stored scope untouched and report (False, False) — the caller falls
     back to whatever is already in the DB.
     """
-    if not store.access_token or not store.shop_domain:
+    if not has_stored_token(store) or not store.shop_domain:
         return (False, False)
 
     try:
-        granted_str = await _oauth.get_access_scopes(store.shop_domain, store.access_token)
+        granted_str = await _oauth.get_access_scopes(store.shop_domain, await aget_store_access_token(db, store))
     except Exception as e:  # network / auth / 404 — non-fatal, just don't reconcile
         logger.warning(f"[Scope Reconcile] Could not read scopes for {store.merchant_id}: {e}")
         return (False, False)
@@ -96,7 +97,7 @@ async def provision_order_access_background(store_id: int) -> None:
     db = SessionLocal()
     try:
         store = db.query(ShopifyStore).filter(ShopifyStore.id == store_id).first()
-        if not store or not store.access_token:
+        if not store or not has_stored_token(store):
             logger.error(f"[Provision Orders] Store {store_id} missing or no token")
             return
 
@@ -108,7 +109,7 @@ async def provision_order_access_background(store_id: int) -> None:
 
         # Register orders/* webhooks now that the scope exists.
         try:
-            await register_webhooks(store.shop_domain, store.access_token, db, store.id)
+            await register_webhooks(store.shop_domain, await aget_store_access_token(db, store), db, store.id)
         except Exception as e:
             logger.error(f"[Provision Orders] Webhook registration failed for {store.merchant_id}: {e}")
 

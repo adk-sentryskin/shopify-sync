@@ -1,17 +1,16 @@
+from typing import Optional
+
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
-from typing import Dict, Optional
-from app.database import get_db
-from app.models import ShopifyStore, Product
-from app.middleware.auth import get_merchant_from_header, verify_api_key
-from app.services.product_reconciliation import reconcile_products, force_full_resync
-from app.services.shopify_oauth import ShopifyOAuth
+
 from app.config import settings
-from app.services.scheduler import (
-    get_scheduler_status,
-    trigger_manual_reconciliation,
-    reschedule_job
-)
+from app.database import get_db
+from app.middleware.auth import get_merchant_from_header, verify_api_key
+from app.models import Product, ShopifyStore
+from app.services.product_reconciliation import force_full_resync, reconcile_products
+from app.services.scheduler import get_scheduler_status, reschedule_job, trigger_manual_reconciliation
+from app.services.shopify_oauth import ShopifyOAuth
+from app.services.shopify_tokens import aget_store_access_token, has_stored_token
 
 router = APIRouter(prefix="/api/sync", tags=["Sync & Reconciliation"])
 
@@ -59,7 +58,7 @@ async def reconcile_products_endpoint(
         - Out of sync products (re-synced)
         - Total synced and marked deleted counts
     """
-    if not merchant.access_token:
+    if not has_stored_token(merchant):
         raise HTTPException(
             status_code=403,
             detail="ShopifyStore has not completed OAuth. Please authenticate first."
@@ -70,7 +69,7 @@ async def reconcile_products_endpoint(
             db=db,
             merchant=merchant,
             shop_domain=merchant.shop_domain,
-            access_token=merchant.access_token,
+            access_token=await aget_store_access_token(db, merchant),
             mark_deleted=mark_deleted,
             force_delete=force_delete
         )
@@ -114,7 +113,7 @@ async def force_full_resync_endpoint(
         - Created vs updated counts
         - Duration and status
     """
-    if not merchant.access_token:
+    if not has_stored_token(merchant):
         raise HTTPException(
             status_code=403,
             detail="ShopifyStore has not completed OAuth. Please authenticate first."
@@ -125,7 +124,7 @@ async def force_full_resync_endpoint(
             db=db,
             merchant=merchant,
             shop_domain=merchant.shop_domain,
-            access_token=merchant.access_token
+            access_token=await aget_store_access_token(db, merchant)
         )
 
         return {
@@ -412,7 +411,7 @@ async def migrate_chatbot_src(
         try:
             await shopify_oauth._write_shop_metafield(
                 merchant.shop_domain,
-                merchant.access_token,
+                await aget_store_access_token(db, merchant),
                 "chatbot_src",
                 settings.CHATBOT_SRC,
             )

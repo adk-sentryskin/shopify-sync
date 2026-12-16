@@ -1,9 +1,10 @@
-from sqlalchemy import Column, Integer, String, DateTime, Text, BigInteger, ForeignKey, Numeric, Index, UniqueConstraint
-from sqlalchemy.sql import func
+from pgvector.sqlalchemy import Vector
+from sqlalchemy import BigInteger, Column, DateTime, ForeignKey, Index, Integer, Numeric, String, Text, UniqueConstraint
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.hybrid import hybrid_property
 from sqlalchemy.orm import relationship
-from sqlalchemy.dialects.postgresql import JSONB
-from pgvector.sqlalchemy import Vector
+from sqlalchemy.sql import func
+
 from app.database import Base
 from app.utils.encryption import get_encryption
 
@@ -20,6 +21,28 @@ class ShopifyStore(Base):
     is_active = Column(Integer, default=1)
     created_at = Column(DateTime(timezone=True), server_default=func.now())
     updated_at = Column(DateTime(timezone=True), onupdate=func.now())
+
+    # Expiring offline tokens (migrations/008). NULL expiry = a legacy
+    # non-expiring token (or a merchant's custom-app token, which we can't refresh).
+    _refresh_token = Column("refresh_token", Text, nullable=True)  # Stored encrypted
+    access_token_expires_at = Column(DateTime(timezone=True), nullable=True)
+    refresh_token_expires_at = Column(DateTime(timezone=True), nullable=True)
+    token_source = Column(String(20), nullable=True)  # 'oauth' | 'custom_app' | NULL (unknown, pre-008)
+    needs_reauth = Column(Integer, nullable=False, default=0, server_default="0")
+
+    @hybrid_property
+    def refresh_token(self) -> str:
+        """Decrypted refresh token, or None (absent or undecryptable)."""
+        if not self._refresh_token:
+            return None
+        try:
+            return get_encryption().decrypt(self._refresh_token)
+        except Exception:
+            return None
+
+    @refresh_token.setter
+    def refresh_token(self, value: str):
+        self._refresh_token = get_encryption().encrypt(value) if value else None
 
     @hybrid_property
     def access_token(self) -> str:

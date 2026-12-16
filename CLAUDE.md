@@ -14,6 +14,8 @@ paying debt off). Never hand-edit the baseline upward.
 | toml `api_version`s equal the config default | `tests/test_config_invariants.py` | `<toml>: [...] != config default ...` |
 | Shopify deliveries ack 2xx (only 401 bad HMAC / 503 transient infra) | `lint_invariants.py` WEBHOOK-NON-2XX | Log and return 200 (reconciliation is the backstop) |
 | Read store tokens only via `get_store_access_token(db, store)` | `lint_invariants.py` TOKEN-VIA-GETTER | Call app.services.shopify_tokens.get_store_access_token(db, store) instead |
+| Token refresh is ahead of expiry, under a row lock, never inline in webhooks (`allow_refresh=False`) | `tests/test_expiring_tokens.py`, `tests/integration/test_token_refresh_db.py` | `no inline refresh` / `refreshed twice` |
+| Code grant asks for expiring tokens (`expiring=1`) | `tests/test_expiring_tokens.py::test_code_grant_requests_expiring_token` | `assert seen["body"]["expiring"] == "1"` |
 | No `time.sleep` in `async def` | ruff ASYNC251 (+ TID251 bans `time.sleep` generally) | `Async functions should not call time.sleep` |
 | No `requests` (blocking, no default timeout) | ruff TID251 banned-api | Use httpx (async, with explicit timeouts) |
 | No new lint debt per (file, rule) | `scripts/lint_ratchet.py` | `NEW DEBT <file> <rule>: N -> M` |

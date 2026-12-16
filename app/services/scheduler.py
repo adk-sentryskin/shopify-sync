@@ -5,18 +5,19 @@ This module handles automatic daily reconciliation of products
 to ensure data consistency between Shopify and the local database.
 """
 
+import asyncio
+import logging
+from typing import Dict
+
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
-from datetime import datetime, timezone
-from typing import Dict, List
-import asyncio
-from sqlalchemy.orm import Session
+
 from app.database import SessionLocal
 from app.models import ShopifyStore
 from app.services.order_persistence import prune_orders
 from app.services.product_reconciliation import reconcile_products
+from app.services.shopify_tokens import aget_store_access_token, has_stored_token
 from app.services.webhook_deliveries import DELIVERY_RETENTION_DAYS, prune_webhook_deliveries
-import logging
 
 # Configure logging
 logging.basicConfig(level=logging.INFO)
@@ -46,7 +47,7 @@ async def run_daily_reconciliation_for_merchant(merchant_id: int):
             logger.warning(f"[Scheduler] ShopifyStore {merchant_id} not found or inactive")
             return
 
-        if not merchant.access_token:
+        if not has_stored_token(merchant):
             logger.warning(f"[Scheduler] ShopifyStore {merchant.merchant_id} has no access token")
             return
 
@@ -57,7 +58,7 @@ async def run_daily_reconciliation_for_merchant(merchant_id: int):
             db=db,
             merchant=merchant,
             shop_domain=merchant.shop_domain,
-            access_token=merchant.access_token,
+            access_token=await aget_store_access_token(db, merchant),
             mark_deleted=False  # Don't auto-delete on scheduled runs
         )
 
@@ -107,7 +108,7 @@ async def run_daily_reconciliation_for_all_merchants():
 
         # Run reconciliation for each merchant
         for merchant in merchants:
-            if merchant.access_token:
+            if has_stored_token(merchant):
                 try:
                     await run_daily_reconciliation_for_merchant(merchant.id)
                     # Small delay between merchants to avoid overloading

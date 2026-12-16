@@ -1,11 +1,14 @@
-from fastapi import APIRouter, Depends, HTTPException, Query, Path
+from typing import Optional
+
+from fastapi import APIRouter, Depends, HTTPException, Path, Query
 from sqlalchemy.orm import Session
-from typing import Dict, Optional
+
 from app.database import get_db
-from app.models import ShopifyStore
 from app.middleware.auth import get_merchant_from_header
-from app.services.shopify_oauth import ShopifyOAuth
+from app.models import ShopifyStore
 from app.services.product_sync import sync_products, sync_single_product
+from app.services.shopify_oauth import ShopifyOAuth
+from app.services.shopify_tokens import aget_store_access_token
 
 router = APIRouter(prefix="/api/products", tags=["Products"])
 shopify_oauth = ShopifyOAuth()
@@ -39,7 +42,7 @@ async def get_products(
 
         data = await shopify_oauth.make_shopify_request(
             shop_domain=merchant.shop_domain,
-            access_token=merchant.access_token,
+            access_token=await aget_store_access_token(db, merchant),
             endpoint=endpoint,
             method="GET"
         )
@@ -76,7 +79,7 @@ async def get_products_count(
     try:
         data = await shopify_oauth.make_shopify_request(
             shop_domain=merchant.shop_domain,
-            access_token=merchant.access_token,
+            access_token=await aget_store_access_token(None, merchant),
             endpoint="/products/count.json",
             method="GET"
         )
@@ -120,7 +123,7 @@ async def get_product(
 
         data = await shopify_oauth.make_shopify_request(
             shop_domain=merchant.shop_domain,
-            access_token=merchant.access_token,
+            access_token=await aget_store_access_token(db, merchant),
             endpoint=endpoint,
             method="GET"
         )

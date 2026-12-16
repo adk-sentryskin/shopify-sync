@@ -20,7 +20,7 @@ Enforced by WEBHOOK-NON-2XX and ASYNC-SYNC-DB in scripts/lint_invariants.py.
 import json
 import logging
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any, Callable, Optional
 
 from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, Query, Request
@@ -39,6 +39,7 @@ from app.services.scope_reconciliation import (
     apply_scope_update,
     provision_order_access_background,
 )
+from app.services.shopify_tokens import aget_store_access_token, clear_tokens, has_stored_token
 from app.services.webhook_deliveries import (
     TRANSIENT_DB_ERRORS,
     Claim,
@@ -308,7 +309,7 @@ def _soft_delete_product(db: Session, store: ShopifyStore, payload: dict) -> dic
                 "product_id": product_id}
     product.is_deleted = 1
     product.status = "deleted"
-    product.deleted_at = datetime.now(timezone.utc)
+    product.deleted_at = datetime.now(UTC)
     db.commit()
     return {"status": "success", "message": "Product soft deleted", "product_id": product_id}
 
@@ -415,7 +416,7 @@ def _parse_header_time(value: Optional[str]) -> Optional[datetime]:
         parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
     except ValueError:
         return None
-    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
 
 
 def _uninstall_work(triggered_at: Optional[datetime]) -> Callable[[Session, ShopifyStore, dict], dict]:
@@ -435,7 +436,7 @@ def _uninstall_store(db: Session, store: ShopifyStore, payload: dict) -> dict:
     """Shopify revokes the token and deletes our subscriptions on uninstall.
     Mirror that locally; product/order data stays until shop/redact (48h)."""
     store.is_active = 0
-    store.access_token = None  # revoked by Shopify; never use it again
+    clear_tokens(store)  # revoked by Shopify; never use it again
     webhooks_deactivated = db.query(Webhook).filter(Webhook.store_id == store.id).update(
         {"is_active": 0}, synchronize_session=False
     )
@@ -498,14 +499,14 @@ def _shop_redact(db: Session, store: ShopifyStore, payload: dict) -> dict:
     ).update({
         "is_deleted": 1,
         "status": "redacted",
-        "deleted_at": datetime.now(timezone.utc),
+        "deleted_at": datetime.now(UTC),
     })
     # Hard-delete attributed orders — the PCD attestation says we erase order
     # data on uninstall.
     orders_deleted = delete_orders_for_merchant(db, store.id)
     db.query(Webhook).filter(Webhook.store_id == store.id).update({"is_active": 0})
     store.is_active = 0
-    store.access_token = None
+    clear_tokens(store)
     db.commit()
     logger.info(f"[GDPR] Shop redact complete: {products_redacted} products redacted, {orders_deleted} orders deleted")
     return {"status": "success", "message": "Shop redact request processed"}
@@ -642,14 +643,14 @@ async def register_webhooks_endpoint(
             detail="ShopifyStore not found or not active"
         )
 
-    if not merchant.access_token:
+    if not has_stored_token(merchant):
         raise HTTPException(
             status_code=400,
             detail="ShopifyStore has no access token. Complete OAuth first."
         )
 
     try:
-        results = await register_webhooks(merchant.shop_domain, merchant.access_token, db, merchant.id)
+        results = await register_webhooks(merchant.shop_domain, await aget_store_access_token(db, merchant), db, merchant.id)
 
         return {
             "status": "success",
@@ -689,14 +690,14 @@ async def list_webhooks_endpoint(
             detail="ShopifyStore not found or not active"
         )
 
-    if not merchant.access_token:
+    if not has_stored_token(merchant):
         raise HTTPException(
             status_code=400,
             detail="ShopifyStore has no access token. Complete OAuth first."
         )
 
     try:
-        webhooks = await list_webhooks(merchant.shop_domain, merchant.access_token)
+        webhooks = await list_webhooks(merchant.shop_domain, await aget_store_access_token(db, merchant))
 
         return {
             "status": "success",
@@ -741,14 +742,14 @@ async def delete_webhook_endpoint(
             detail="ShopifyStore not found or not active"
         )
 
-    if not merchant.access_token:
+    if not has_stored_token(merchant):
         raise HTTPException(
             status_code=400,
             detail="ShopifyStore has no access token. Complete OAuth first."
         )
 
     try:
-        await delete_webhook(merchant.shop_domain, merchant.access_token, webhook_id, db)
+        await delete_webhook(merchant.shop_domain, await aget_store_access_token(db, merchant), webhook_id, db)
 
         return {
             "status": "success",
@@ -792,14 +793,14 @@ async def sync_webhooks_endpoint(
             detail="ShopifyStore not found or not active"
         )
 
-    if not merchant.access_token:
+    if not has_stored_token(merchant):
         raise HTTPException(
             status_code=400,
             detail="ShopifyStore has no access token. Complete OAuth first."
         )
 
     try:
-        sync_results = await sync_webhooks(merchant.shop_domain, merchant.access_token, db, merchant.id)
+        sync_results = await sync_webhooks(merchant.shop_domain, await aget_store_access_token(db, merchant), db, merchant.id)
 
         return {
             **sync_results,

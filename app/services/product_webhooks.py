@@ -34,7 +34,7 @@ from sqlalchemy.orm import Session
 from app.config import settings
 from app.models import Product, ShopifyStore
 from app.services import product_sync, shopify_oauth
-from app.services.shopify_tokens import MissingAccessToken, get_store_access_token
+from app.services.shopify_tokens import MissingAccessToken, TokenRefreshUnavailable, get_store_access_token
 
 logger = logging.getLogger(__name__)
 
@@ -183,8 +183,10 @@ def load_product_context(db: Session, store: ShopifyStore, product_id: int) -> P
         Product.embedding_text_hash, Product.is_deleted,
     ).filter(Product.shopify_product_id == product_id).first()
     try:
-        token = get_store_access_token(db, store)
-    except MissingAccessToken:
+        # No inline refresh: it could blow the 5s webhook budget. An expired
+        # token means no fetch; the delivered payload is the fallback.
+        token = get_store_access_token(db, store, allow_refresh=False)
+    except (MissingAccessToken, TokenRefreshUnavailable):
         token = None
     ctx = ProductContext(
         store_id=store.id,

@@ -16,7 +16,7 @@ the PII-free allowlist enforced from the API request through to the DB.
 """
 
 import logging
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from typing import Dict, Optional
 
 from sqlalchemy import func, or_
@@ -25,11 +25,12 @@ from sqlalchemy.orm import Session
 
 from app.models import Order, ShopifyStore
 from app.services.order_attribution import (
-    ATTRIBUTION_PREFIX,
     _ORDER_FIELDS,
+    ATTRIBUTION_PREFIX,
     _is_attribution_attr,
 )
 from app.services.shopify_oauth import ShopifyOAuth
+from app.services.shopify_tokens import aget_store_access_token
 
 logger = logging.getLogger(__name__)
 
@@ -203,7 +204,7 @@ async def backfill_attributed_orders(
     try:
         data = await oauth.make_shopify_request(
             shop_domain=store.shop_domain,
-            access_token=store.access_token,
+            access_token=await aget_store_access_token(db, store),
             endpoint=endpoint,
             method="GET",
         )
@@ -242,7 +243,7 @@ def prune_orders(db: Session, retention_days: int = RETENTION_DAYS) -> int:
     Hard-delete orders whose `shopify_created_at` is older than retention_days.
     Enforces the 60-day retention attested to with Shopify. Returns count.
     """
-    cutoff = datetime.now(timezone.utc) - timedelta(days=retention_days)
+    cutoff = datetime.now(UTC) - timedelta(days=retention_days)
     deleted = db.query(Order).filter(Order.shopify_created_at < cutoff).delete(
         synchronize_session=False
     )

@@ -24,6 +24,7 @@ from typing import Dict, List, Optional
 
 from app.models import ShopifyStore
 from app.services.shopify_oauth import ShopifyOAuth
+from app.services.shopify_tokens import aget_store_access_token
 
 logger = logging.getLogger(__name__)
 
@@ -121,7 +122,7 @@ async def fetch_attributed_orders(
 
     data = await oauth.make_shopify_request(
         shop_domain=merchant.shop_domain,
-        access_token=merchant.access_token,
+        access_token=await aget_store_access_token(None, merchant),
         endpoint=endpoint,
         method="GET",
     )

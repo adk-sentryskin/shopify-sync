@@ -1,16 +1,19 @@
 import asyncio
-from contextlib import asynccontextmanager
-from fastapi import FastAPI, Request
-from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
-from fastapi.openapi.utils import get_openapi
-from app.database import engine, Base
-from app.routers import oauth, shopify_data, webhooks, variants, sync, admin_app, custom_app, orders
-from app.config import settings
-from app.services.scheduler import start_scheduler, stop_scheduler
-from sqlalchemy import text
 import logging
 import secrets
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.openapi.utils import get_openapi
+from fastapi.responses import JSONResponse
+from sqlalchemy import text
+
+from app.config import settings
+from app.database import Base, engine
+from app.routers import admin_app, custom_app, oauth, orders, shopify_data, sync, variants, webhooks
+from app.services.scheduler import start_scheduler, stop_scheduler
+from app.services.shopify_tokens import register_token_error_handlers
 
 # Configure logging
 logging.basicConfig(level=logging.INFO)
@@ -48,6 +51,23 @@ with engine.connect() as conn:
     except Exception as e:
         conn.rollback()
         logger.warning(f"Could not ensure products.embedding_text_hash column: {e}")
+
+# migrations/008: expiring offline token columns. Every query on ShopifyStore
+# selects these, so a deploy that ran before the migration would 500 everywhere.
+with engine.connect() as conn:
+    try:
+        for ddl in (
+            "ALTER TABLE shopify_sync.shopify_stores ADD COLUMN IF NOT EXISTS refresh_token TEXT",
+            "ALTER TABLE shopify_sync.shopify_stores ADD COLUMN IF NOT EXISTS access_token_expires_at TIMESTAMPTZ",
+            "ALTER TABLE shopify_sync.shopify_stores ADD COLUMN IF NOT EXISTS refresh_token_expires_at TIMESTAMPTZ",
+            "ALTER TABLE shopify_sync.shopify_stores ADD COLUMN IF NOT EXISTS token_source VARCHAR(20)",
+            "ALTER TABLE shopify_sync.shopify_stores ADD COLUMN IF NOT EXISTS needs_reauth INTEGER NOT NULL DEFAULT 0",
+        ):
+            conn.execute(text(ddl))
+        conn.commit()
+    except Exception as e:
+        conn.rollback()
+        logger.warning(f"Could not ensure shopify_stores expiring-token columns: {e}")
 
 
 @asynccontextmanager
@@ -88,6 +108,9 @@ app = FastAPI(
         "persistAuthorization": True  # Remember authorization between page refreshes
     }
 )
+
+register_token_error_handlers(app)
+
 
 # Define security schemes for Swagger UI
 # This adds "Authorize" button in Swagger UI to input headers

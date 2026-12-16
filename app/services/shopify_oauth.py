@@ -190,7 +190,9 @@ class ShopifyOAuth:
         payload = {
             "client_id": self.api_key,
             "client_secret": self.api_secret,
-            "code": code
+            "code": code,
+            # Expiring offline token + rotating refresh token (Shopify, Jan 1 2027).
+            "expiring": "1",
         }
 
         async with httpx.AsyncClient(timeout=SHOPIFY_TIMEOUT) as client:
