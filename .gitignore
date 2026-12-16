@@ -43,3 +43,8 @@ wheels/
 # Logs
 *.log
 logs/
+
+# Lint ratchet scratch output
+.lint/
+.pytest_cache/
+.ruff_cache/

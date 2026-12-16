@@ -1,0 +1,6 @@
+# Test + lint toolchain. Runtime deps come from requirements.txt.
+-r requirements.txt
+pytest==8.3.4
+ruff==0.8.4
+# anyio (pulled in by fastapi/starlette) provides the @pytest.mark.anyio plugin
+# used for event-loop responsiveness tests; httpx (runtime dep) backs TestClient.
