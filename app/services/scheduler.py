@@ -15,6 +15,7 @@ from app.database import SessionLocal
 from app.models import ShopifyStore
 from app.services.order_persistence import prune_orders
 from app.services.product_reconciliation import reconcile_products
+from app.services.webhook_deliveries import DELIVERY_RETENTION_DAYS, prune_webhook_deliveries
 import logging
 
 # Configure logging
@@ -145,6 +146,24 @@ async def run_daily_order_prune():
         db.close()
 
 
+def _prune_webhook_deliveries_blocking() -> int:
+    db = SessionLocal()
+    try:
+        return prune_webhook_deliveries(db, DELIVERY_RETENTION_DAYS)
+    finally:
+        db.close()
+
+
+async def run_daily_webhook_delivery_prune():
+    """Delete webhook dedupe rows older than 7 days. Shopify retries a delivery
+    for up to 4 hours, so a week is ample; this only bounds table growth."""
+    try:
+        deleted = await asyncio.to_thread(_prune_webhook_deliveries_blocking)
+        logger.info(f"[Scheduler] Webhook delivery prune complete: {deleted} rows deleted")
+    except Exception as e:
+        logger.error(f"[Scheduler] Webhook delivery prune failed: {str(e)}")
+
+
 def start_scheduler():
     """
     Start the APScheduler with daily reconciliation + order prune jobs.
@@ -181,10 +200,19 @@ def start_scheduler():
         max_instances=1,
     )
 
+    scheduler.add_job(
+        run_daily_webhook_delivery_prune,
+        trigger=CronTrigger(hour=3, minute=30, timezone='UTC'),
+        id='daily_webhook_delivery_prune',
+        name='Daily Webhook Delivery Dedupe Prune (7-day)',
+        replace_existing=True,
+        max_instances=1,
+    )
+
     scheduler.start()
     logger.info(
         "[Scheduler] Started — Daily reconciliation at 2:00 AM UTC, "
-        "order prune at 3:00 AM UTC"
+        "order prune at 3:00 AM UTC, webhook delivery prune at 3:30 AM UTC"
     )
 
     return scheduler

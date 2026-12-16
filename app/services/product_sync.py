@@ -1,5 +1,5 @@
 from sqlalchemy.orm import Session
-from sqlalchemy import func
+from sqlalchemy import func, or_
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from typing import Dict, List, Optional
 from datetime import datetime
@@ -7,6 +7,7 @@ import httpx
 import time
 import asyncio
 import logging
+import threading
 from app.models import Product, ShopifyStore
 from app.config import settings
 from app.utils.helpers import sanitize_shop_domain
@@ -15,6 +16,8 @@ logger = logging.getLogger(__name__)
 
 # Lazy import for embedding service (only if embeddings enabled)
 _embedding_service = None
+_embedding_service_lock = threading.Lock()
+EMBEDDING_INIT_LOCK_WAIT_SECONDS = 5.0
 
 # DB column -> the Shopify payload key it is derived from.
 #
@@ -55,12 +58,24 @@ def get_embedding_service():
     embeddings for the lifetime of this instance."""
     global _embedding_service
     if _embedding_service is None and settings.ENABLE_EMBEDDINGS:
+        # Called from worker threads (bulk sync, webhook embedding pool, the
+        # startup warm-up): serialize so Vertex is initialised once.
+        # Bounded wait: Vertex init makes a network call with no timeout, and
+        # a hung init must not wedge every later caller (webhook embedding
+        # threads, the nightly reconciliation) behind this lock forever.
+        if not _embedding_service_lock.acquire(timeout=EMBEDDING_INIT_LOCK_WAIT_SECONDS):
+            logger.warning("⚠️ Embedding service initialisation still in progress; skipping embeddings this call")
+            return None
         try:
-            from app.services.embedding_service import get_embedding_service as _get_svc
-            _embedding_service = _get_svc()
-            logger.info("✅ Embedding service initialized")
-        except Exception as e:
-            logger.warning(f"⚠️ Embedding service not available: {e}")
+            if _embedding_service is None:
+                try:
+                    from app.services.embedding_service import get_embedding_service as _get_svc
+                    _embedding_service = _get_svc()
+                    logger.info("✅ Embedding service initialized")
+                except Exception as e:
+                    logger.warning(f"⚠️ Embedding service not available: {e}")
+        finally:
+            _embedding_service_lock.release()
     return _embedding_service
 
 
@@ -252,19 +267,27 @@ def _is_partial_row(row: dict) -> bool:
     return 'raw_data' not in row
 
 
-def _execute_upsert(db: Session, rows: List[dict]) -> None:
+def _execute_upsert(db: Session, rows: List[dict], only_if_not_older: bool = False) -> int:
     """Write prepared rows with INSERT ... ON CONFLICT DO UPDATE. Does not commit.
+    Returns the number of rows inserted or updated (a row the WHERE guard
+    skipped is not counted).
 
     The DO UPDATE SET lists only the columns the row actually carries, so a
     column the payload never mentioned keeps whatever is already stored. Rows
     are grouped by column signature because one INSERT statement needs a
     uniform column list — a page from a single Shopify fetch is one group.
+
+    only_if_not_older: skip the update when the stored shopify_updated_at is
+    newer than the incoming one. Webhooks arrive out of order; checking in the
+    statement itself (not a prior SELECT) keeps two racing deliveries safe.
     """
     table = Product.__table__
 
     groups = {}
     for row in rows:
         groups.setdefault(frozenset(row.keys()), []).append(row)
+
+    written = 0
 
     for columns, group in groups.items():
         for start in range(0, len(group), UPSERT_CHUNK_SIZE):
@@ -284,12 +307,24 @@ def _execute_upsert(db: Session, rows: List[dict]) -> None:
             set_['synced_at'] = func.now()
             set_['updated_at'] = func.now()
 
-            db.execute(
+            where = None
+            if only_if_not_older and 'shopify_updated_at' in columns:
+                where = or_(
+                    table.c.shopify_updated_at.is_(None),
+                    stmt.excluded.shopify_updated_at.is_(None),
+                    stmt.excluded.shopify_updated_at >= table.c.shopify_updated_at,
+                )
+
+            result = db.execute(
                 stmt.on_conflict_do_update(
                     index_elements=['shopify_product_id'],
-                    set_=set_
+                    set_=set_,
+                    where=where,
                 )
             )
+            written += max(result.rowcount or 0, 0)
+
+    return written
 
 
 def _sync_products_individually(

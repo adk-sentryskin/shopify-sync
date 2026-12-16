@@ -1,3 +1,4 @@
+import asyncio
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -36,6 +37,18 @@ with engine.connect() as conn:
         conn.rollback()
         logger.warning(f"Could not ensure products unique index (may already exist): {e}")
 
+# create_all() never adds columns to an existing table; keep the code and the
+# schema in step for columns added after the table was created (migrations/007).
+with engine.connect() as conn:
+    try:
+        conn.execute(text(
+            "ALTER TABLE shopify_sync.products ADD COLUMN IF NOT EXISTS embedding_text_hash VARCHAR(64)"
+        ))
+        conn.commit()
+    except Exception as e:
+        conn.rollback()
+        logger.warning(f"Could not ensure products.embedding_text_hash column: {e}")
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -43,6 +56,13 @@ async def lifespan(app: FastAPI):
     FastAPI lifespan event handler - manages startup and shutdown events
     """
     # Startup
+    if settings.ENABLE_EMBEDDINGS:
+        # Initialise Vertex in the background so the first products/* webhook
+        # doesn't pay model init inside its 5s Shopify budget. Not awaited:
+        # startup must not depend on Vertex being reachable.
+        from app.services.product_sync import get_embedding_service
+        asyncio.get_running_loop().run_in_executor(None, get_embedding_service)
+
     if settings.ENABLE_SCHEDULER:
         logger.info("Starting scheduler for daily product reconciliation")
         start_scheduler()
@@ -114,6 +134,7 @@ def custom_openapi():
         "/api/webhooks/orders/updated",
         "/api/webhooks/orders/cancelled",
         "/api/webhooks/app/scopes_update",
+        "/api/webhooks/app/uninstalled",
         "/api/webhooks/compliance",  # Single endpoint for all compliance webhooks
         "/api/webhooks/customers/data_request",
         "/api/webhooks/customers/redact",
@@ -202,6 +223,7 @@ async def api_key_middleware(request: Request, call_next):
         "/api/webhooks/orders/updated",
         "/api/webhooks/orders/cancelled",
         "/api/webhooks/app/scopes_update",
+        "/api/webhooks/app/uninstalled",
         "/api/webhooks/compliance",  # Single endpoint for all compliance webhooks
         "/api/webhooks/customers/data_request",
         "/api/webhooks/customers/redact",
