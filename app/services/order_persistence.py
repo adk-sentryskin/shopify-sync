@@ -19,6 +19,8 @@ import logging
 from datetime import datetime, timedelta, timezone
 from typing import Dict, Optional
 
+from sqlalchemy import func, or_
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 
 from app.models import Order, ShopifyStore
@@ -143,31 +145,40 @@ def upsert_order(
     if row is None:
         return None
 
-    existing = db.query(Order).filter(
-        Order.shopify_order_id == row["shopify_order_id"]
-    ).first()
+    # INSERT ... ON CONFLICT instead of query-then-insert: orders/create and
+    # orders/updated for a new order routinely arrive together, and two
+    # requests that both saw "no row" used to race into an IntegrityError (500).
+    # Update mutable fields only — never reassign the identifiers (id,
+    # shopify_order_id, store_id) or shopify_created_at. The WHERE keeps an
+    # out-of-order (older) event from overwriting newer data.
+    mutable_fields = (
+        "order_name", "shopify_updated_at",
+        "chekout_ai_session", "chekout_ai_agent", "chekout_ai_source",
+        "line_items", "discount_codes", "total_price", "currency",
+        "financial_status", "source_name", "cart_token",
+        "note_attributes_raw", "last_event_type",
+    )
+    table = Order.__table__
+    stmt = pg_insert(table).values(**row)
+    set_ = {field: stmt.excluded[field] for field in mutable_fields}
+    set_["updated_at"] = func.now()
+    stmt = stmt.on_conflict_do_update(
+        index_elements=["shopify_order_id"],
+        set_=set_,
+        where=or_(
+            table.c.shopify_updated_at.is_(None),
+            stmt.excluded.shopify_updated_at.is_(None),
+            stmt.excluded.shopify_updated_at >= table.c.shopify_updated_at,
+        ),
+    )
+    try:
+        db.execute(stmt)
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
 
-    if existing:
-        # Update mutable fields only — never reassign the primary identifiers
-        # (id, shopify_order_id, store_id) or shopify_created_at on subsequent
-        # events; those should be stable across the lifetime of the order.
-        mutable_fields = (
-            "order_name", "shopify_updated_at",
-            "chekout_ai_session", "chekout_ai_agent", "chekout_ai_source",
-            "line_items", "discount_codes", "total_price", "currency",
-            "financial_status", "source_name", "cart_token",
-            "note_attributes_raw", "last_event_type",
-        )
-        for field in mutable_fields:
-            setattr(existing, field, row[field])
-        order = existing
-    else:
-        order = Order(**row)
-        db.add(order)
-
-    db.commit()
-    db.refresh(order)
-    return order
+    return db.query(Order).filter(Order.shopify_order_id == row["shopify_order_id"]).first()
 
 
 async def backfill_attributed_orders(
