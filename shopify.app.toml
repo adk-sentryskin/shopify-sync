@@ -26,3 +26,20 @@ use_legacy_install_flow = false
 
 [auth]
 redirect_urls = [ "https://ai-builder.chekout.ai/sync/shopify/callback", "https://app.chekout.ai/sync/shopify/callback" ]
+
+[network_access]
+# Every server the storefront widget (theme app extension -> chatbot.js ->
+# iframe) loads from or sends requests to. Required for apps on the online
+# store (deploys rejected since Dec 8 2026; delisting Jan 1 2027). Shopify
+# combines these into a storefront Content-Security-Policy. Keep in step with
+# chekoutai-frontend/public/chatbot.js and the chatbot_src metafield.
+allowed_sources = [
+  "https://app.chekout.ai",                                      # chatbot.js (prod metafield), widget iframe
+  "https://ai-builder.chekout.ai",                               # chatbot.js default in blocks/chatbot.liquid
+  "https://chekout-chatbot-v4-579388332064.us-central1.run.app", # chat + agent config API (prod)
+  "https://merchant-onboarding-api-393304610205.us-central1.run.app", # API chatbot.js uses when loaded from ai-builder (staging)
+  "https://www.googletagmanager.com",                            # gtag.js
+  "https://*.google-analytics.com",                              # GA4 collect (region1., www.)
+  "https://fonts.googleapis.com",                                # widget font CSS
+  "https://fonts.gstatic.com",                                   # widget font files
+]
