@@ -14,6 +14,7 @@ Run migrations in chronological order:
 6. `005_add_orders_table.sql` - Adds agent-attributed orders table
 7. `006_add_webhook_deliveries.sql` (2026-12-16) - Webhook delivery dedupe table (X-Shopify-Webhook-Id)
 8. `007_add_product_embedding_text_hash.sql` (2026-12-16) - Hash of embedded text (skip re-embedding on price-only updates)
+9. `008_add_expiring_token_columns.sql` (2026-12-16) - Expiring offline token columns on `shopify_stores`
 
 ## Fresh Installation
 
@@ -40,6 +41,7 @@ psql -h your-host -U your-user -d your-database
 \i migrations/005_add_orders_table.sql
 \i migrations/006_add_webhook_deliveries.sql
 \i migrations/007_add_product_embedding_text_hash.sql
+\i migrations/008_add_expiring_token_columns.sql
 ```
 
 Or using environment variables:
@@ -164,6 +166,27 @@ startup also creates the table if it is missing.
 ### 007_add_product_embedding_text_hash.sql (2026-12-16)
 Adds nullable `products.embedding_text_hash` (sha256 of the embedded text).
 Lets webhooks skip Vertex on price-only updates and retry an embedding that
-timed out. Also applied idempotently at app startup (`app/main.py`).
+timed out. Also ensured at app startup (`app/schema.py`).
 
 **Rollback:** `ALTER TABLE shopify_sync.products DROP COLUMN IF EXISTS embedding_text_hash;`
+
+### 008_add_expiring_token_columns.sql (2026-12-16)
+Adds `refresh_token` (encrypted), `access_token_expires_at`,
+`refresh_token_expires_at`, `token_source` and `needs_reauth INTEGER NOT NULL
+DEFAULT 0` to `shopify_stores` for Shopify's expiring offline tokens. Existing
+rows keep their legacy token with NULL expiry (candidates for
+`scripts/migrate_to_expiring_tokens.py`). Idempotent; also ensured at app
+startup (`app/schema.py`).
+
+**Rollback:** see the end of the file. Only safe before
+`migrate_to_expiring_tokens.py --apply` has run: after that the refresh tokens
+it drops are the only way to keep API access.
+
+## Startup schema guard
+`app/schema.py` (`ensure_schema`, called from `app/main.py`) runs
+`create_all()` and adds the 007/008 columns and the products unique index if
+they are missing. It checks the catalog first and only runs DDL for what is
+missing, under `lock_timeout = 5s`: a no-op `ALTER TABLE ... ADD COLUMN IF NOT
+EXISTS` still queues for an ACCESS EXCLUSIVE lock and would block every query
+on the table behind any open transaction. Running the migrations before the
+deploy is still the intended order. Tests: `tests/integration/test_migrations_db.py`.

@@ -14,7 +14,7 @@
 --                             the merchant must reconnect
 --
 -- Idempotent: safe to re-run. Matches app.models.ShopifyStore. The app also
--- adds these columns at startup (app/main.py), so a deploy can't outrun it.
+-- adds missing columns at startup (app/schema.py), so a deploy can't outrun it.
 
 ALTER TABLE shopify_sync.shopify_stores ADD COLUMN IF NOT EXISTS refresh_token TEXT;
 ALTER TABLE shopify_sync.shopify_stores ADD COLUMN IF NOT EXISTS access_token_expires_at TIMESTAMPTZ;

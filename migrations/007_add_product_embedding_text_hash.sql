@@ -6,7 +6,7 @@
 -- attempt timed out so the next delivery retries instead of leaving a vector
 -- that describes old text. NULL = unknown (legacy rows, bulk sync).
 --
--- Idempotent. app/main.py also runs this ADD COLUMN IF NOT EXISTS at startup,
+-- Idempotent. app/schema.py also adds this column at startup if it is missing,
 -- because create_all() never adds columns to an existing table.
 
 ALTER TABLE shopify_sync.products
