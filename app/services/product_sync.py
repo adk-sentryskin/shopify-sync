@@ -1,5 +1,5 @@
 from sqlalchemy.orm import Session
-from sqlalchemy import func, or_
+from sqlalchemy import case, func, or_
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from typing import Dict, List, Optional
 from datetime import datetime
@@ -180,6 +180,9 @@ def upsert_product(db: Session, merchant: ShopifyStore, product_data: dict, prec
                     f"(missing {missing_product_keys(product_data)}); updating only "
                     f"the fields it carries"
                 )
+            if product.status == 'redacted' and not _is_partial_row(parsed_data):
+                # Shopify still has it: the store reinstalled after shop/redact.
+                product.is_deleted, product.deleted_at = 0, None
             # Update all fields — includes store_id/merchant_id so ownership
             # transfers correctly when a shop reconnects under a different merchant
             for key, val in parsed_data.items():
@@ -267,7 +270,8 @@ def _is_partial_row(row: dict) -> bool:
     return 'raw_data' not in row
 
 
-def _execute_upsert(db: Session, rows: List[dict], only_if_not_older: bool = False) -> int:
+def _execute_upsert(db: Session, rows: List[dict], only_if_not_older: bool = False,
+                    revive_redacted: bool = False) -> int:
     """Write prepared rows with INSERT ... ON CONFLICT DO UPDATE. Does not commit.
     Returns the number of rows inserted or updated (a row the WHERE guard
     skipped is not counted).
@@ -280,6 +284,11 @@ def _execute_upsert(db: Session, rows: List[dict], only_if_not_older: bool = Fal
     only_if_not_older: skip the update when the stored shopify_updated_at is
     newer than the incoming one. Webhooks arrive out of order; checking in the
     statement itself (not a prior SELECT) keeps two racing deliveries safe.
+
+    revive_redacted: for rows read from Shopify's current catalog (bulk sync).
+    A product that shop/redact marked deleted (status 'redacted') but that
+    Shopify still lists belongs to a store that reinstalled: clear the soft
+    delete. Products soft-deleted by products/delete stay deleted.
     """
     table = Product.__table__
 
@@ -306,6 +315,11 @@ def _execute_upsert(db: Session, rows: List[dict], only_if_not_older: bool = Fal
             # so stamp the sync timestamps explicitly.
             set_['synced_at'] = func.now()
             set_['updated_at'] = func.now()
+            if revive_redacted and 'raw_data' in columns:
+                # SET expressions see the row as it was, so this tests the old status.
+                redacted = table.c.status == 'redacted'
+                set_['is_deleted'] = case((redacted, 0), else_=table.c.is_deleted)
+                set_['deleted_at'] = case((redacted, None), else_=table.c.deleted_at)
 
             where = None
             if only_if_not_older and 'shopify_updated_at' in columns:
@@ -337,7 +351,7 @@ def _sync_products_individually(
     and one commit at a time, so a single bad product can't cost the page."""
     for row in rows:
         try:
-            _execute_upsert(db, [row])
+            _execute_upsert(db, [row], revive_redacted=True)
             db.commit()
             stats['synced_count'] += 1
             if row['shopify_product_id'] in existing_ids:
@@ -417,7 +431,7 @@ def sync_products(db: Session, merchant: ShopifyStore, products_data: List[dict]
         return stats
 
     try:
-        _execute_upsert(db, writable_rows)
+        _execute_upsert(db, writable_rows, revive_redacted=True)
         db.commit()
     except Exception as e:
         db.rollback()
