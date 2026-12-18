@@ -649,8 +649,11 @@ async def register_webhooks_endpoint(
             detail="ShopifyStore has no access token. Complete OAuth first."
         )
 
+    # Outside the try: TokenNeedsReauth/TokenRefreshUnavailable must reach the
+    # app's handlers (409/503), not the generic 500 below.
+    access_token = await aget_store_access_token(db, merchant)
     try:
-        results = await register_webhooks(merchant.shop_domain, await aget_store_access_token(db, merchant), db, merchant.id)
+        results = await register_webhooks(merchant.shop_domain, access_token, db, merchant.id)
 
         return {
             "status": "success",
@@ -696,8 +699,11 @@ async def list_webhooks_endpoint(
             detail="ShopifyStore has no access token. Complete OAuth first."
         )
 
+    # Outside the try: TokenNeedsReauth/TokenRefreshUnavailable must reach the
+    # app's handlers (409/503), not the generic 500 below.
+    access_token = await aget_store_access_token(db, merchant)
     try:
-        webhooks = await list_webhooks(merchant.shop_domain, await aget_store_access_token(db, merchant))
+        webhooks = await list_webhooks(merchant.shop_domain, access_token)
 
         return {
             "status": "success",
@@ -748,8 +754,11 @@ async def delete_webhook_endpoint(
             detail="ShopifyStore has no access token. Complete OAuth first."
         )
 
+    # Outside the try: TokenNeedsReauth/TokenRefreshUnavailable must reach the
+    # app's handlers (409/503), not the generic 500 below.
+    access_token = await aget_store_access_token(db, merchant)
     try:
-        await delete_webhook(merchant.shop_domain, await aget_store_access_token(db, merchant), webhook_id, db)
+        await delete_webhook(merchant.shop_domain, access_token, webhook_id, db)
 
         return {
             "status": "success",
@@ -799,8 +808,11 @@ async def sync_webhooks_endpoint(
             detail="ShopifyStore has no access token. Complete OAuth first."
         )
 
+    # Outside the try: TokenNeedsReauth/TokenRefreshUnavailable must reach the
+    # app's handlers (409/503), not the generic 500 below.
+    access_token = await aget_store_access_token(db, merchant)
     try:
-        sync_results = await sync_webhooks(merchant.shop_domain, await aget_store_access_token(db, merchant), db, merchant.id)
+        sync_results = await sync_webhooks(merchant.shop_domain, access_token, db, merchant.id)
 
         return {
             **sync_results,

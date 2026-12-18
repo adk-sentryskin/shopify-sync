@@ -64,12 +64,15 @@ async def reconcile_products_endpoint(
             detail="ShopifyStore has not completed OAuth. Please authenticate first."
         )
 
+    # Outside the try: TokenNeedsReauth/TokenRefreshUnavailable must reach the
+    # app's handlers (409/503), not the generic 500 below.
+    access_token = await aget_store_access_token(db, merchant)
     try:
         results = await reconcile_products(
             db=db,
             merchant=merchant,
             shop_domain=merchant.shop_domain,
-            access_token=await aget_store_access_token(db, merchant),
+            access_token=access_token,
             mark_deleted=mark_deleted,
             force_delete=force_delete
         )
@@ -119,12 +122,15 @@ async def force_full_resync_endpoint(
             detail="ShopifyStore has not completed OAuth. Please authenticate first."
         )
 
+    # Outside the try: TokenNeedsReauth/TokenRefreshUnavailable must reach the
+    # app's handlers (409/503), not the generic 500 below.
+    access_token = await aget_store_access_token(db, merchant)
     try:
         results = await force_full_resync(
             db=db,
             merchant=merchant,
             shop_domain=merchant.shop_domain,
-            access_token=await aget_store_access_token(db, merchant)
+            access_token=access_token
         )
 
         return {
