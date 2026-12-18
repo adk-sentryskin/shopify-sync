@@ -13,12 +13,14 @@ import hmac
 import importlib
 import json
 import random
+import re
 import sys
 import threading
 import types
 import uuid
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 
+import httpx
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -393,3 +395,105 @@ def fake_embedder(monkeypatch, ctx) -> FakeEmbedder:
 @pytest.fixture
 def prepare_text():
     return _real_prepare_product_text()
+
+
+# --------------------------------------------------------------------------
+# Real app + Shopify faked at the HTTP layer (test_e2e_app_db.py & co.)
+# --------------------------------------------------------------------------
+
+API_HEADERS = {"X-API-Key": "test-api-key"}
+
+
+class FakeShopify:
+    """Admin API + OAuth token endpoint for any *.myshopify.com shop."""
+
+    def __init__(self):
+        self.requests: list[httpx.Request] = []
+        self.products: dict[int, dict] = {}
+        self.valid_tokens: set[str] = set()
+        # token endpoint behaviour: list of (status, json) consumed in order
+        self.token_responses: list[tuple[int, dict]] = []
+
+    def token_calls(self) -> list[dict]:
+        return [json.loads(r.content) for r in self.requests if r.url.path == "/admin/oauth/access_token"]
+
+    def admin_calls(self) -> list[httpx.Request]:
+        return [r for r in self.requests if r.url.path.startswith("/admin/api/")]
+
+    def handler(self, request: httpx.Request) -> httpx.Response:
+        self.requests.append(request)
+        path = request.url.path
+        if path == "/admin/oauth/access_token" and request.method == "POST":
+            status, body = self.token_responses.pop(0)
+            if status == 200 and body.get("access_token"):
+                self.valid_tokens.add(body["access_token"])
+            return httpx.Response(status, json=body)
+        if not path.startswith(f"/admin/api/{settings.SHOPIFY_API_VERSION}/"):
+            return httpx.Response(404, json={"errors": "wrong api version"})
+        if request.headers.get("X-Shopify-Access-Token") not in self.valid_tokens:
+            return httpx.Response(401, json={"errors": "[API] Invalid API key or access token"})
+        if path.endswith("/products/count.json"):
+            return httpx.Response(200, json={"count": len(self.products)})
+        m = re.search(r"/products/(\d+)\.json$", path)
+        if m:
+            p = self.products.get(int(m.group(1)))
+            return httpx.Response(200, json={"product": p}) if p else httpx.Response(404, json={})
+        return httpx.Response(404, json={})
+
+
+@pytest.fixture
+def shopify(monkeypatch) -> FakeShopify:
+    fake = FakeShopify()
+    transport = httpx.MockTransport(fake.handler)
+    for cls in (httpx.Client, httpx.AsyncClient):
+        real_init = cls.__init__
+
+        def init(self, *a, _real=real_init, **kw):
+            if kw.get("transport") is None:
+                kw["transport"] = transport
+            _real(self, *a, **kw)
+
+        monkeypatch.setattr(cls, "__init__", init)
+    return fake
+
+
+@pytest.fixture(scope="session")
+def real_app():
+    """app.main.app: every router, the API-key middleware, token error handlers."""
+    from app.main import app as main_app
+    return main_app
+
+
+@pytest.fixture
+def app_client(real_app):
+    with TestClient(real_app, raise_server_exceptions=False) as c:
+        yield c
+
+
+def make_token_store(ctx, *, token: str, expires_in: timedelta | None = None,
+                     refresh_token: str | None = None) -> ShopifyStore:
+    with SessionLocal() as db:
+        domain = new_domain("e2e-")
+        s = ShopifyStore(merchant_id=f"__itest_{uuid.uuid4().hex[:12]}", shop_domain=domain,
+                         is_active=1, needs_reauth=0)
+        s.access_token = token
+        if expires_in is not None:
+            s.access_token_expires_at = datetime.now(UTC) + expires_in
+            s.refresh_token = refresh_token
+            s.refresh_token_expires_at = datetime.now(UTC) + timedelta(days=80)
+            s.token_source = "oauth"
+        db.add(s)
+        db.commit()
+        db.refresh(s)
+        ctx.store_ids.add(s.id)
+        ctx.merchant_ids.add(s.merchant_id)
+        ctx.domains.add(domain)
+        db.expunge(s)
+        return s
+
+
+def load_store(store_id) -> ShopifyStore:
+    with SessionLocal() as db:
+        s = db.get(ShopifyStore, store_id)
+        db.expunge(s)
+        return s
