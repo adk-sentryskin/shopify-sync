@@ -1,0 +1,46 @@
+# Tooling config only — this service is not packaged/installed.
+# Invariants are enforced by checks that fail the build (see CLAUDE.md and
+# `make verify`), not by comments. Existing debt is tolerated by the ratchet
+# (scripts/lint_ratchet.py + lint-baseline.json); new debt fails the build.
+
+[tool.ruff]
+target-version = "py311"   # matches the production image (Dockerfile)
+line-length = 120
+extend-exclude = [".venv", "extensions", "node_modules"]
+
+[tool.ruff.lint]
+select = [
+    "E", "F",   # pycodestyle errors, pyflakes
+    "B",        # bugbear
+    "I",        # import order
+    "UP",       # pyupgrade
+    "ASYNC",    # blocking calls in async code (ASYNC251 = time.sleep in async def)
+    "S",        # bandit (security)
+    "TID",      # tidy-imports: banned-api below
+]
+ignore = [
+    "E501",     # long lines: formatting noise, not a bug class
+    "B008",     # Depends()/Query()/Header() in defaults is the FastAPI idiom
+    "UP006", "UP007", "UP035",  # typing.Optional/List -> PEP 604/585 churn only
+    "S311",     # random for non-crypto use (jitter, test data)
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S101", "S105", "S106", "S108", "S603"]   # asserts, fake secrets, fixed-argv subprocess
+"scripts/**" = ["S101", "E402"]
+
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+# Simple "don't import/call X here" rules. Richer rules live in scripts/lint_invariants.py.
+"requests".msg = "Use httpx (async, with explicit timeouts) — requests blocks the event loop and has no default timeout."
+"time.sleep".msg = "Blocking sleep. In async code use `await asyncio.sleep(...)`; in sync code justify it with `# noqa: TID251` and a comment."
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra --strict-markers"
+markers = [
+    "db: integration test against a real Postgres+pgvector; runs only when TEST_DB_DSN is set",
+]
+filterwarnings = [
+    "ignore::DeprecationWarning",
+    "ignore::FutureWarning:google.*",
+]

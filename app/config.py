@@ -23,7 +23,7 @@ class Settings(BaseSettings):
     # Shopify API - can be provided as env vars or secrets
     SHOPIFY_API_KEY: str
     SHOPIFY_API_SECRET: str
-    SHOPIFY_API_VERSION: str = "2025-10"
+    SHOPIFY_API_VERSION: str = "2026-10"  # 2025-10 retired Oct 2026; bump with the toml files (tests/test_config_invariants.py)
     # Required scopes — always requested at OAuth. These are all read-only,
     # contain no protected customer data, and require NO Shopify review.
     SHOPIFY_SCOPES: str = (

@@ -1,5 +1,5 @@
 from sqlalchemy.orm import Session
-from sqlalchemy import func
+from sqlalchemy import case, func, or_
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from typing import Dict, List, Optional
 from datetime import datetime
@@ -7,6 +7,7 @@ import httpx
 import time
 import asyncio
 import logging
+import threading
 from app.models import Product, ShopifyStore
 from app.config import settings
 from app.utils.helpers import sanitize_shop_domain
@@ -15,6 +16,8 @@ logger = logging.getLogger(__name__)
 
 # Lazy import for embedding service (only if embeddings enabled)
 _embedding_service = None
+_embedding_service_lock = threading.Lock()
+EMBEDDING_INIT_LOCK_WAIT_SECONDS = 5.0
 
 # DB column -> the Shopify payload key it is derived from.
 #
@@ -55,12 +58,24 @@ def get_embedding_service():
     embeddings for the lifetime of this instance."""
     global _embedding_service
     if _embedding_service is None and settings.ENABLE_EMBEDDINGS:
+        # Called from worker threads (bulk sync, webhook embedding pool, the
+        # startup warm-up): serialize so Vertex is initialised once.
+        # Bounded wait: Vertex init makes a network call with no timeout, and
+        # a hung init must not wedge every later caller (webhook embedding
+        # threads, the nightly reconciliation) behind this lock forever.
+        if not _embedding_service_lock.acquire(timeout=EMBEDDING_INIT_LOCK_WAIT_SECONDS):
+            logger.warning("⚠️ Embedding service initialisation still in progress; skipping embeddings this call")
+            return None
         try:
-            from app.services.embedding_service import get_embedding_service as _get_svc
-            _embedding_service = _get_svc()
-            logger.info("✅ Embedding service initialized")
-        except Exception as e:
-            logger.warning(f"⚠️ Embedding service not available: {e}")
+            if _embedding_service is None:
+                try:
+                    from app.services.embedding_service import get_embedding_service as _get_svc
+                    _embedding_service = _get_svc()
+                    logger.info("✅ Embedding service initialized")
+                except Exception as e:
+                    logger.warning(f"⚠️ Embedding service not available: {e}")
+        finally:
+            _embedding_service_lock.release()
     return _embedding_service
 
 
@@ -165,6 +180,9 @@ def upsert_product(db: Session, merchant: ShopifyStore, product_data: dict, prec
                     f"(missing {missing_product_keys(product_data)}); updating only "
                     f"the fields it carries"
                 )
+            if product.status == 'redacted' and not _is_partial_row(parsed_data):
+                # Shopify still has it: the store reinstalled after shop/redact.
+                product.is_deleted, product.deleted_at = 0, None
             # Update all fields — includes store_id/merchant_id so ownership
             # transfers correctly when a shop reconnects under a different merchant
             for key, val in parsed_data.items():
@@ -241,6 +259,11 @@ def _prepare_product_rows(
         row['merchant_id'] = merchant.merchant_id
         # None is meaningful here — see _execute_upsert's COALESCE.
         row['embedding'] = embeddings_map.get(product_id)
+        if row['embedding'] is not None:
+            # The webhook path's embedding_text_hash describes the vector it
+            # wrote; this one replaces that vector, so drop the hash (NULL =
+            # compare against raw_data, written in the same statement).
+            row['embedding_text_hash'] = None
         rows_by_id[product_id] = row
 
     return list(rows_by_id.values()), skipped
@@ -252,19 +275,33 @@ def _is_partial_row(row: dict) -> bool:
     return 'raw_data' not in row
 
 
-def _execute_upsert(db: Session, rows: List[dict]) -> None:
+def _execute_upsert(db: Session, rows: List[dict], only_if_not_older: bool = False,
+                    revive_redacted: bool = False) -> int:
     """Write prepared rows with INSERT ... ON CONFLICT DO UPDATE. Does not commit.
+    Returns the number of rows inserted or updated (a row the WHERE guard
+    skipped is not counted).
 
     The DO UPDATE SET lists only the columns the row actually carries, so a
     column the payload never mentioned keeps whatever is already stored. Rows
     are grouped by column signature because one INSERT statement needs a
     uniform column list — a page from a single Shopify fetch is one group.
+
+    only_if_not_older: skip the update when the stored shopify_updated_at is
+    newer than the incoming one. Webhooks arrive out of order; checking in the
+    statement itself (not a prior SELECT) keeps two racing deliveries safe.
+
+    revive_redacted: for rows read from Shopify's current catalog (bulk sync).
+    A product that shop/redact marked deleted (status 'redacted') but that
+    Shopify still lists belongs to a store that reinstalled: clear the soft
+    delete. Products soft-deleted by products/delete stay deleted.
     """
     table = Product.__table__
 
     groups = {}
     for row in rows:
         groups.setdefault(frozenset(row.keys()), []).append(row)
+
+    written = 0
 
     for columns, group in groups.items():
         for start in range(0, len(group), UPSERT_CHUNK_SIZE):
@@ -283,13 +320,30 @@ def _execute_upsert(db: Session, rows: List[dict]) -> None:
             # so stamp the sync timestamps explicitly.
             set_['synced_at'] = func.now()
             set_['updated_at'] = func.now()
+            if revive_redacted and 'raw_data' in columns:
+                # SET expressions see the row as it was, so this tests the old status.
+                redacted = table.c.status == 'redacted'
+                set_['is_deleted'] = case((redacted, 0), else_=table.c.is_deleted)
+                set_['deleted_at'] = case((redacted, None), else_=table.c.deleted_at)
 
-            db.execute(
+            where = None
+            if only_if_not_older and 'shopify_updated_at' in columns:
+                where = or_(
+                    table.c.shopify_updated_at.is_(None),
+                    stmt.excluded.shopify_updated_at.is_(None),
+                    stmt.excluded.shopify_updated_at >= table.c.shopify_updated_at,
+                )
+
+            result = db.execute(
                 stmt.on_conflict_do_update(
                     index_elements=['shopify_product_id'],
-                    set_=set_
+                    set_=set_,
+                    where=where,
                 )
             )
+            written += max(result.rowcount or 0, 0)
+
+    return written
 
 
 def _sync_products_individually(
@@ -302,7 +356,7 @@ def _sync_products_individually(
     and one commit at a time, so a single bad product can't cost the page."""
     for row in rows:
         try:
-            _execute_upsert(db, [row])
+            _execute_upsert(db, [row], only_if_not_older=True, revive_redacted=True)
             db.commit()
             stats['synced_count'] += 1
             if row['shopify_product_id'] in existing_ids:
@@ -381,8 +435,11 @@ def sync_products(db: Session, merchant: ShopifyStore, products_data: List[dict]
     if not writable_rows:
         return stats
 
+    # only_if_not_older: a page is a snapshot. Reconciliation fetches the
+    # whole catalog before writing, and a products/* webhook may have stored
+    # a newer state meanwhile; an older snapshot must not overwrite it.
     try:
-        _execute_upsert(db, writable_rows)
+        _execute_upsert(db, writable_rows, only_if_not_older=True, revive_redacted=True)
         db.commit()
     except Exception as e:
         db.rollback()

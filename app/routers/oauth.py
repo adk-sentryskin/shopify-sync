@@ -1,23 +1,25 @@
-from fastapi import APIRouter, Depends, HTTPException, BackgroundTasks, Request, Query
-from fastapi.responses import RedirectResponse
-from sqlalchemy.orm import Session
-from sqlalchemy import text as sa_text
-from typing import Dict, Optional
-from datetime import datetime, timezone
-from app.database import get_db
-from app.models import ShopifyStore
-from app.schemas import OAuthGenerateURL, ShopifyStoreResponse, OAuthComplete
-from app.services.shopify_oauth import ShopifyOAuth
-from app.services.webhook_manager import register_webhooks
-from app.services.product_sync import fetch_all_products_from_shopify
-from app.middleware.auth import get_merchant_from_header
-from app.utils.helpers import sanitize_shop_domain
-from app.config import settings
+import hashlib
+import hmac as hmac_lib
 import json as _json
 import logging
 import re
-import hmac as hmac_lib
-import hashlib
+from datetime import UTC, datetime
+from typing import Dict, Optional
+
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request
+from fastapi.responses import RedirectResponse
+from sqlalchemy import text as sa_text
+from sqlalchemy.orm import Session
+
+from app.database import get_db
+from app.middleware.auth import get_merchant_from_header
+from app.models import ShopifyStore
+from app.schemas import OAuthComplete, OAuthGenerateURL, ShopifyStoreResponse
+from app.services.product_sync import fetch_all_products_from_shopify
+from app.services.shopify_oauth import ShopifyOAuth
+from app.services.shopify_tokens import aget_store_access_token, apply_token_response, clear_tokens, has_stored_token
+from app.services.webhook_manager import register_webhooks
+from app.utils.helpers import sanitize_shop_domain
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/oauth", tags=["OAuth"])
@@ -136,8 +138,9 @@ async def shopify_install(request: Request):
     The `state` param is set to the sanitized shop domain so the callback can
     resolve the store even if there is no pre-existing merchant record.
     """
-    from app.config import settings
     from urllib.parse import urlencode
+
+    from app.config import settings
 
     params = dict(request.query_params)
 
@@ -156,7 +159,7 @@ async def shopify_install(request: Request):
     # Validate timestamp (prevent replay attacks)
     try:
         ts = int(timestamp)
-        now = int(datetime.now(timezone.utc).timestamp())
+        now = int(datetime.now(UTC).timestamp())
         if abs(now - ts) > 300:
             raise HTTPException(status_code=400, detail="Install request timestamp expired")
     except ValueError:
@@ -256,8 +259,9 @@ async def generate_oauth_url(oauth_data: OAuthGenerateURL):
     Frontend provides shop domain, merchant ID, and their callback URL.
     Backend generates the complete authorization URL with proper parameters.
     """
-    from app.config import settings
     from urllib.parse import urlencode
+
+    from app.config import settings
 
     shop_domain = sanitize_shop_domain(oauth_data.shop_domain) if oauth_data.shop_domain else None
 
@@ -327,8 +331,9 @@ async def upgrade_scopes(
     Drives the dashboard "Enable sales attribution" CTA: the frontend calls
     this, then redirects the merchant to the returned URL.
     """
-    from app.config import settings
     from urllib.parse import urlencode
+
+    from app.config import settings
 
     merchant = db.query(ShopifyStore).filter(
         ShopifyStore.merchant_id == merchant_id,
@@ -429,7 +434,7 @@ async def complete_oauth(
     # Validate timestamp (required for replay attack prevention)
     try:
         callback_timestamp = int(oauth_data.timestamp)
-        current_timestamp = int(datetime.now(timezone.utc).timestamp())
+        current_timestamp = int(datetime.now(UTC).timestamp())
         time_difference = abs(current_timestamp - callback_timestamp)
 
         if time_difference > 300:
@@ -498,8 +503,7 @@ async def complete_oauth(
         token_exchanged = False
         try:
             token_data = await shopify_oauth.exchange_code_for_token(shop_domain, oauth_data.code)
-            merchant.access_token = token_data.get("access_token")
-            merchant.scope = token_data.get("scope")
+            apply_token_response(merchant, token_data)
             merchant.is_active = 1
             token_exchanged = True
         except Exception as token_error:
@@ -508,7 +512,7 @@ async def complete_oauth(
 
             # If we have an existing valid token, this is just a re-auth with a
             # reused code — return existing data instead of erroring.
-            if merchant and merchant.is_active == 1 and merchant.access_token:
+            if merchant and merchant.is_active == 1 and has_stored_token(merchant):
                 logger.info(f"[OAuth Complete] Using existing token for merchant: {merchant.merchant_id}")
             else:
                 # No existing token to fall back on — genuinely broken
@@ -534,7 +538,7 @@ async def complete_oauth(
         # Preferred over REST; also resolves the real myshopify domain for App Store installs.
         all_domains: list = []
         try:
-            gql_shop = await shopify_oauth.get_shop_info_graphql(shop_domain, merchant.access_token)
+            gql_shop = await shopify_oauth.get_shop_info_graphql(shop_domain, await aget_store_access_token(db, merchant))
             shop_name = gql_shop.get("name", shop_domain)
             canonical_domain = gql_shop.get("myshopifyDomain", shop_domain)
             primary_domain = (gql_shop.get("primaryDomain") or {}).get("host", shop_domain)
@@ -585,13 +589,13 @@ async def complete_oauth(
 
         # Write merchant_id as shop metafield for the Liquid theme extension
         try:
-            await shopify_oauth.write_merchant_id_metafield(shop_domain, merchant.access_token, merchant.merchant_id, settings.CHATBOT_SRC)
+            await shopify_oauth.write_merchant_id_metafield(shop_domain, await aget_store_access_token(db, merchant), merchant.merchant_id, settings.CHATBOT_SRC)
         except Exception as meta_error:
             logger.warning(f"[OAuth Complete] Metafield write failed (non-blocking): {str(meta_error)}")
 
         # Register webhooks (non-blocking - log errors but don't fail OAuth)
         try:
-            webhook_results = await register_webhooks(shop_domain, merchant.access_token, db, merchant.id)
+            webhook_results = await register_webhooks(shop_domain, await aget_store_access_token(db, merchant), db, merchant.id)
         except Exception as webhook_error:
             logger.error(f"[OAuth Complete] Webhook registration failed: {str(webhook_error)}")
             webhook_results = {"error": "Webhook registration failed, will retry later"}
@@ -603,7 +607,7 @@ async def complete_oauth(
                 initial_product_sync_background,
                 merchant.id,
                 shop_domain,
-                merchant.access_token
+                await aget_store_access_token(db, merchant)
             )
             sync_result = {"status": "started_in_background"}
         else:
@@ -702,7 +706,7 @@ async def disconnect_merchant(
     no longer appears as connected.
     """
     merchant.is_active = 0
-    merchant.access_token = None
+    clear_tokens(merchant)
     db.commit()
     logger.info(f"[Disconnect] Merchant {merchant.merchant_id} deactivated")
     return {"message": "Disconnected", "merchant_id": merchant.merchant_id}

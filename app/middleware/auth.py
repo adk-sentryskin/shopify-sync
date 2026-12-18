@@ -1,10 +1,13 @@
-from fastapi import Header, HTTPException, Depends
-from sqlalchemy.orm import Session
+import secrets
 from typing import Optional
+
+from fastapi import Depends, Header, HTTPException
+from sqlalchemy.orm import Session
+
+from app.config import settings
 from app.database import get_db
 from app.models import ShopifyStore
-from app.config import settings
-import secrets
+from app.services.shopify_tokens import has_stored_token
 
 
 async def verify_api_key(x_api_key: Optional[str] = Header(None)) -> bool:
@@ -46,7 +49,7 @@ async def get_merchant_from_header(
             detail="ShopifyStore not found or inactive"
         )
 
-    if not merchant.access_token:
+    if not has_stored_token(merchant):
         raise HTTPException(
             status_code=403,
             detail="ShopifyStore has not completed OAuth. Please authenticate first."

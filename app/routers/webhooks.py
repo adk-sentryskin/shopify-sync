@@ -1,21 +1,57 @@
-from fastapi import APIRouter, Request, HTTPException, Depends, Header, Query, BackgroundTasks
-from sqlalchemy.orm import Session
-from typing import Optional
-from datetime import datetime, timezone
+"""Shopify webhook receivers (+ admin endpoints for subscription management).
+
+Delivery contract (Shopify): answer 2xx within 5 seconds; deliveries are
+at-least-once and may arrive out of order; non-2xx/timeouts are retried 8 times
+over 4 hours, and a subscription that keeps failing is removed. So every topic
+handler here:
+
+- verifies HMAC first (401 on a bad signature — the only auth failure);
+- never blocks the event loop (sync DB work runs in the threadpool; handlers
+  without network I/O are plain `def`, which FastAPI runs in the threadpool);
+- acknowledges unknown/inactive shops, malformed bodies, duplicates and
+  data-level processing errors with 200 + a log line — none of those can
+  succeed on a retry, and reconciliation is the backstop;
+- answers 503 only when the database itself is unreachable, so Shopify's retry
+  can deliver the change once it is back (the dedupe claim is released first).
+
+Enforced by WEBHOOK-NON-2XX and ASYNC-SYNC-DB in scripts/lint_invariants.py.
+"""
+
 import json
+import logging
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from typing import Any, Callable, Optional
+
+from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, Query, Request
+from fastapi.concurrency import run_in_threadpool
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import Session
+
 from app.database import get_db
-from app.models import ShopifyStore, Product
+from app.models import Order, Product, ShopifyStore, Webhook
+from app.services import product_webhooks
 from app.services.order_persistence import (
     delete_orders_for_merchant,
     upsert_order,
 )
-from app.services.product_sync import upsert_product
 from app.services.scope_reconciliation import (
     apply_scope_update,
     provision_order_access_background,
 )
-from app.utils.webhook_verification import verify_webhook, extract_shop_domain, extract_webhook_topic
-from app.services.webhook_manager import register_webhooks, list_webhooks, delete_webhook, sync_webhooks
+from app.services.shopify_tokens import aget_store_access_token, clear_tokens, has_stored_token
+from app.services.webhook_deliveries import (
+    TRANSIENT_DB_ERRORS,
+    Claim,
+    claim_delivery,
+    find_store,
+    mark_delivered,
+    release_delivery,
+)
+from app.services.webhook_manager import delete_webhook, list_webhooks, register_webhooks, sync_webhooks
+from app.utils.webhook_verification import verify_webhook
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/webhooks", tags=["Webhooks"])
 
@@ -24,17 +60,16 @@ async def verify_shopify_webhook(
     request: Request,
     x_shopify_hmac_sha256: Optional[str] = Header(None, alias="X-Shopify-Hmac-SHA256"),
     x_shopify_shop_domain: Optional[str] = Header(None, alias="X-Shopify-Shop-Domain"),
-    x_shopify_topic: Optional[str] = Header(None, alias="X-Shopify-Topic")
+    x_shopify_topic: Optional[str] = Header(None, alias="X-Shopify-Topic"),
+    x_shopify_webhook_id: Optional[str] = Header(None, alias="X-Shopify-Webhook-Id"),
+    x_shopify_triggered_at: Optional[str] = Header(None, alias="X-Shopify-Triggered-At"),
 ):
     """
     Dependency to verify Shopify webhook authenticity
-    
+
     Verifies HMAC signature using X-Shopify-Hmac-SHA256 header.
     Returns 401 Unauthorized if signature is invalid (required by Shopify review).
     """
-    import logging
-    logger = logging.getLogger(__name__)
-    
     # Read raw body for HMAC verification
     body = await request.body()
 
@@ -61,293 +96,290 @@ async def verify_shopify_webhook(
         x_shopify_shop_domain = "test.myshopify.com"  # Default for automated tests
 
     logger.debug(f"Webhook verified successfully: topic={x_shopify_topic}, shop={x_shopify_shop_domain}")
-    
-    # Decode body to string for JSON parsing
-    try:
-        body_str = body.decode('utf-8')
-    except UnicodeDecodeError:
-        logger.error("Failed to decode webhook body as UTF-8")
-        raise HTTPException(
-            status_code=400,
-            detail="Invalid webhook body encoding"
-        )
-    
+
     return {
-        "body": body_str,
+        # Signed by Shopify, so not attacker-controlled; decode leniently and
+        # let JSON parsing decide whether it is usable.
+        "body": body.decode("utf-8", errors="replace"),
         "shop_domain": x_shopify_shop_domain,
-        "topic": x_shopify_topic
+        "topic": x_shopify_topic,
+        "webhook_id": x_shopify_webhook_id,
+        "triggered_at": x_shopify_triggered_at,
     }
+
+
+# ---------------------------------------------------------------------------
+# Delivery plumbing
+# ---------------------------------------------------------------------------
+
+@dataclass
+class Delivery:
+    topic: str
+    shop_domain: str
+    webhook_id: Optional[str]
+    payload: Any
+    claimed: bool = False
+
+
+def _ack(status: str, delivery: Optional[Delivery] = None, **extra) -> dict:
+    out = {"status": status}
+    if delivery is not None:
+        out["topic"] = delivery.topic
+        out["shop_domain"] = delivery.shop_domain
+    out.update(extra)
+    return out
+
+
+def _delivery(webhook_data: dict, topic: str) -> Delivery:
+    try:
+        payload = json.loads(webhook_data["body"])
+    except (json.JSONDecodeError, TypeError):
+        payload = None
+    return Delivery(
+        topic=webhook_data.get("topic") or topic,
+        shop_domain=webhook_data["shop_domain"],
+        webhook_id=webhook_data.get("webhook_id"),
+        payload=payload,
+    )
+
+
+def _gate(db: Session, delivery: Delivery, *, active_only: bool) -> tuple[Optional[ShopifyStore], Optional[dict]]:
+    """Sync. Returns (store, None) when the delivery should be processed, or
+    (None, ack) when it should just be acknowledged. Raises 503 when another
+    attempt of the same delivery is still in flight: acking it as a duplicate
+    would lose the event if that attempt then fails."""
+    if not isinstance(delivery.payload, dict):
+        logger.warning(f"[Webhook {delivery.topic}] {delivery.shop_domain}: body is not a JSON object; acked")
+        return None, _ack("ignored", delivery, reason="invalid_json")
+
+    store = find_store(db, delivery.shop_domain, active_only=active_only)
+    if store is None:
+        # Not an error for Shopify to retry: uninstalled/inactive shop, or a
+        # delivery racing an install. Log so state drift is visible.
+        logger.warning(f"[Webhook {delivery.topic}] No {'active ' if active_only else ''}store for {delivery.shop_domain}; acked")
+        return None, _ack("ignored", delivery, reason="unknown_or_inactive_shop")
+
+    if delivery.webhook_id:
+        claim = claim_delivery(db, delivery.webhook_id, delivery.topic, delivery.shop_domain)
+        if claim is Claim.DONE:
+            logger.info(f"[Webhook {delivery.topic}] Duplicate delivery {delivery.webhook_id}; acked")
+            return None, _ack("duplicate", delivery, webhook_id=delivery.webhook_id)
+        if claim is Claim.IN_FLIGHT:
+            logger.info(f"[Webhook {delivery.topic}] Delivery {delivery.webhook_id} in flight elsewhere; retry later")
+            raise HTTPException(status_code=503, detail="Delivery is being processed; retry later")
+        delivery.claimed = True
+    return store, None
+
+
+def _gate_failure(delivery: Delivery, exc: Exception) -> HTTPException:
+    """Nothing has been processed yet and the DB (or its schema) is the
+    problem — e.g. unreachable, or deployed before migration 006 ran. A retry
+    can succeed, so ask for one rather than acking and dropping the event."""
+    logger.error(f"[Webhook {delivery.topic}] Could not open delivery for {delivery.shop_domain}: {exc}")
+    return HTTPException(status_code=503, detail="Temporarily unable to process; please retry")
+
+
+def _close_delivery(db: Session, delivery: Delivery) -> None:
+    """Sync. Mark the claim done so later retries are acked as duplicates."""
+    if delivery.claimed and delivery.webhook_id:
+        mark_delivered(db, delivery.webhook_id)
+
+
+def _close_delivery_quietly(db: Session, delivery: Delivery) -> None:
+    try:
+        _rollback_quietly(db)
+        _close_delivery(db, delivery)
+    except Exception:
+        logger.warning(f"[Webhook {delivery.topic}] Could not close delivery {delivery.webhook_id}", exc_info=True)
+
+
+def _transient_failure(db: Session, delivery: Delivery, exc: Exception) -> HTTPException:
+    """Sync. Log, release the dedupe claim so the retry is processed, and
+    build the 503 for Shopify to retry."""
+    logger.error(f"[Webhook {delivery.topic}] Database unavailable for {delivery.shop_domain}: {exc}")
+    if delivery.claimed and delivery.webhook_id:
+        release_delivery(db, delivery.webhook_id)
+    return HTTPException(status_code=503, detail="Temporarily unable to process; please retry")
+
+
+def _rollback_quietly(db: Session) -> None:
+    try:
+        db.rollback()
+    except Exception:
+        logger.debug("rollback failed", exc_info=True)
+
+
+def _handle_sync(
+    db: Session,
+    webhook_data: dict,
+    topic: str,
+    work: Callable[[Session, ShopifyStore, dict], dict],
+    *,
+    active_only: bool = True,
+) -> dict:
+    """Run a sync topic handler with the shared ack/dedupe/error policy.
+    Called from plain `def` handlers, i.e. already in the threadpool."""
+    delivery = _delivery(webhook_data, topic)
+    try:
+        store, ack = _gate(db, delivery, active_only=active_only)
+    except SQLAlchemyError as e:
+        _rollback_quietly(db)
+        raise _gate_failure(delivery, e) from e
+    if ack is not None:
+        return ack
+
+    try:
+        result = work(db, store, delivery.payload)
+        _close_delivery(db, delivery)
+        return result
+    except TRANSIENT_DB_ERRORS as e:
+        _rollback_quietly(db)
+        raise _transient_failure(db, delivery, e) from e
+    except Exception:
+        logger.exception(f"[Webhook {delivery.topic}] Processing failed for {delivery.shop_domain}; acked")
+        _close_delivery_quietly(db, delivery)  # acked: a retry would fail the same way
+        return _ack("error_logged", delivery)
+
+
+# ---------------------------------------------------------------------------
+# Products
+# ---------------------------------------------------------------------------
+
+async def _product_change(db: Session, webhook_data: dict, topic: str) -> dict:
+    """products/create and products/update: see app.services.product_webhooks."""
+    deadline = product_webhooks.Deadline(product_webhooks.WEBHOOK_BUDGET_SECONDS)
+    delivery = _delivery(webhook_data, topic)
+    try:
+        store, ack = await run_in_threadpool(_gate, db, delivery, active_only=True)
+    except SQLAlchemyError as e:
+        await run_in_threadpool(_rollback_quietly, db)
+        raise _gate_failure(delivery, e) from e
+    if ack is not None:
+        return ack
+
+    try:
+        product_id = delivery.payload.get("id")
+        if not isinstance(product_id, int):
+            logger.warning(f"[Webhook {topic}] {delivery.shop_domain}: payload has no product id; acked")
+            await run_in_threadpool(_close_delivery, db, delivery)
+            return _ack("ignored", delivery, reason="no_product_id")
+        ctx = await run_in_threadpool(product_webhooks.load_product_context, db, store, product_id)
+        result = await product_webhooks.apply_product_change(
+            db, ctx, delivery.payload, deadline, run_in_threadpool
+        )
+        await run_in_threadpool(_close_delivery, db, delivery)
+        logger.info(f"[Webhook {topic}] {ctx.merchant_id} product {product_id}: {result}")
+        return {**_ack(result.pop("status"), delivery), **result}
+    except TRANSIENT_DB_ERRORS as e:
+        await run_in_threadpool(_rollback_quietly, db)
+        raise await run_in_threadpool(_transient_failure, db, delivery, e) from e
+    except Exception:
+        logger.exception(f"[Webhook {topic}] Processing failed for {delivery.shop_domain}; acked")
+        await run_in_threadpool(_close_delivery_quietly, db, delivery)
+        return _ack("error_logged", delivery)
 
 
 @router.post("/products/create")
 async def product_create_webhook(
-    request: Request,
     db: Session = Depends(get_db),
-    webhook_data: dict = Depends(verify_shopify_webhook)
+    webhook_data: dict = Depends(verify_shopify_webhook),
 ):
-    """
-    Handle Shopify product/create webhook
-
-    Triggered when a new product is created in Shopify
-    """
-    try:
-        shop_domain = webhook_data["shop_domain"]
-        product_data = json.loads(webhook_data["body"])
-
-        # Find merchant by shop domain
-        merchant = db.query(ShopifyStore).filter(
-            ShopifyStore.shop_domain == shop_domain,
-            ShopifyStore.is_active == 1
-        ).first()
-
-        if not merchant:
-            raise HTTPException(
-                status_code=404,
-                detail=f"ShopifyStore not found for shop: {shop_domain}"
-            )
-
-        # Sync the new product
-        upsert_product(db, merchant, product_data)
-
-        return {
-            "status": "success",
-            "message": "Product created and synced",
-            "product_id": product_data.get('id'),
-            "shop_domain": shop_domain
-        }
-
-    except json.JSONDecodeError as e:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Invalid JSON in webhook body: {str(e)}"
-        )
-    except Exception as e:
-        raise HTTPException(
-            status_code=500,
-            detail=f"Failed to process webhook: {str(e)}"
-        )
+    """products/create — a change notification; the current product is fetched."""
+    return await _product_change(db, webhook_data, "products/create")
 
 
 @router.post("/products/update")
 async def product_update_webhook(
-    request: Request,
     db: Session = Depends(get_db),
-    webhook_data: dict = Depends(verify_shopify_webhook)
+    webhook_data: dict = Depends(verify_shopify_webhook),
 ):
-    """
-    Handle Shopify product/update webhook
+    """products/update — a change notification; the current product is fetched,
+    so the newest prices/variants land in raw_data regardless of ordering."""
+    return await _product_change(db, webhook_data, "products/update")
 
-    Triggered when a product is updated in Shopify
-    """
-    try:
-        shop_domain = webhook_data["shop_domain"]
-        product_data = json.loads(webhook_data["body"])
 
-        # Find merchant by shop domain
-        merchant = db.query(ShopifyStore).filter(
-            ShopifyStore.shop_domain == shop_domain,
-            ShopifyStore.is_active == 1
-        ).first()
-
-        if not merchant:
-            raise HTTPException(
-                status_code=404,
-                detail=f"ShopifyStore not found for shop: {shop_domain}"
-            )
-
-        # Sync the updated product
-        upsert_product(db, merchant, product_data)
-
-        return {
-            "status": "success",
-            "message": "Product updated and synced",
-            "product_id": product_data.get('id'),
-            "shop_domain": shop_domain
-        }
-
-    except json.JSONDecodeError as e:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Invalid JSON in webhook body: {str(e)}"
-        )
-    except Exception as e:
-        raise HTTPException(
-            status_code=500,
-            detail=f"Failed to process webhook: {str(e)}"
-        )
+def _soft_delete_product(db: Session, store: ShopifyStore, payload: dict) -> dict:
+    product_id = payload.get("id")
+    product = db.query(Product).filter(
+        Product.shopify_product_id == product_id,
+        Product.merchant_id == store.merchant_id,
+    ).first()
+    if product is None:
+        return {"status": "success", "message": "Product not stored (never synced or already deleted)",
+                "product_id": product_id}
+    product.is_deleted = 1
+    product.status = "deleted"
+    product.deleted_at = datetime.now(UTC)
+    db.commit()
+    return {"status": "success", "message": "Product soft deleted", "product_id": product_id}
 
 
 @router.post("/products/delete")
-async def product_delete_webhook(
-    request: Request,
+def product_delete_webhook(
     db: Session = Depends(get_db),
-    webhook_data: dict = Depends(verify_shopify_webhook)
+    webhook_data: dict = Depends(verify_shopify_webhook),
 ):
-    """
-    Handle Shopify product/delete webhook
+    """products/delete — soft delete (is_deleted=1)."""
+    return _handle_sync(db, webhook_data, "products/delete", _soft_delete_product)
 
-    Triggered when a product is deleted in Shopify
-    """
-    try:
-        shop_domain = webhook_data["shop_domain"]
-        product_data = json.loads(webhook_data["body"])
-        shopify_product_id = product_data.get('id')
 
-        # Find merchant by shop domain
-        merchant = db.query(ShopifyStore).filter(
-            ShopifyStore.shop_domain == shop_domain,
-            ShopifyStore.is_active == 1
-        ).first()
+# ---------------------------------------------------------------------------
+# Orders
+# ---------------------------------------------------------------------------
 
-        if not merchant:
-            raise HTTPException(
-                status_code=404,
-                detail=f"ShopifyStore not found for shop: {shop_domain}"
+def _order_event(event_type: str) -> Callable[[Session, ShopifyStore, dict], dict]:
+    """Persist the order only if it carries agent attribution (`_chekout_ai_*`);
+    non-attributed orders are acknowledged and dropped."""
+
+    def work(db: Session, store: ShopifyStore, order_data: dict) -> dict:
+        persisted = upsert_order(db, store, order_data, event_type=event_type)
+        if persisted is None:
+            logger.info(
+                f"[Order {event_type}] {store.merchant_id}: order {order_data.get('id')} not agent-attributed, skipped"
             )
-
-        # Find and soft delete the product
-        product = db.query(Product).filter(
-            Product.shopify_product_id == shopify_product_id,
-            Product.merchant_id == merchant.merchant_id
-        ).first()
-
-        if product:
-            # Soft delete: Mark as deleted instead of removing from database
-            product.is_deleted = 1
-            product.status = 'deleted'
-            product.deleted_at = datetime.now(timezone.utc)
-            db.commit()
-            message = "Product soft deleted (marked as deleted in database)"
-        else:
-            message = "Product not found in database (already deleted or never synced)"
-
         return {
             "status": "success",
-            "message": message,
-            "product_id": shopify_product_id,
-            "shop_domain": shop_domain
-        }
-
-    except json.JSONDecodeError as e:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Invalid JSON in webhook body: {str(e)}"
-        )
-    except Exception as e:
-        raise HTTPException(
-            status_code=500,
-            detail=f"Failed to process webhook: {str(e)}"
-        )
-
-
-async def _handle_order_event(
-    webhook_data: dict,
-    db: Session,
-    event_type: str,
-) -> dict:
-    """
-    Shared handler for orders/create, orders/updated, orders/cancelled.
-
-    Persists the order in shopify_sync.orders ONLY if it carries agent
-    attribution attributes (`_chekout_ai_*`). Non-attributed orders are
-    silently acknowledged with a 200 — we don't want to store anything we
-    don't have a use for, and Shopify still expects a success ack.
-    """
-    import logging
-    logger = logging.getLogger(__name__)
-
-    shop_domain = webhook_data["shop_domain"]
-    try:
-        order_data = json.loads(webhook_data["body"])
-    except json.JSONDecodeError as e:
-        raise HTTPException(status_code=400, detail=f"Invalid JSON: {str(e)}")
-
-    merchant = db.query(ShopifyStore).filter(
-        ShopifyStore.shop_domain == shop_domain,
-        ShopifyStore.is_active == 1,
-    ).first()
-    if not merchant:
-        # Returning 200 here would silently swallow rogue webhooks. We log and
-        # 404 so the operator notices state drift, and Shopify will retry —
-        # but only the topic-level handlers can decide that. For now: 404.
-        raise HTTPException(
-            status_code=404,
-            detail=f"ShopifyStore not found for shop: {shop_domain}",
-        )
-
-    persisted = upsert_order(db, merchant, order_data, event_type=event_type)
-    if persisted is None:
-        logger.info(
-            f"[Order {event_type}] {merchant.merchant_id}: order "
-            f"{order_data.get('id')} not agent-attributed, skipped"
-        )
-        return {
-            "status": "success",
-            "attributed": False,
+            "attributed": persisted is not None,
             "order_id": order_data.get("id"),
-            "shop_domain": shop_domain,
+            "event_type": event_type,
         }
 
-    return {
-        "status": "success",
-        "attributed": True,
-        "order_id": persisted.shopify_order_id,
-        "shop_domain": shop_domain,
-        "event_type": event_type,
-    }
+    return work
 
 
 @router.post("/orders/create")
-async def order_create_webhook(
-    request: Request,
+def order_create_webhook(
     db: Session = Depends(get_db),
     webhook_data: dict = Depends(verify_shopify_webhook),
 ):
-    """
-    Handle Shopify orders/create webhook. Requires read_orders on the merchant;
-    subscription itself is gated by webhook_manager.has_scope check.
-    """
-    try:
-        return await _handle_order_event(webhook_data, db, event_type="create")
-    except HTTPException:
-        raise
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to process orders/create: {str(e)}")
+    """orders/create. Subscribed only when the merchant granted read_orders."""
+    return _handle_sync(db, webhook_data, "orders/create", _order_event("create"))
 
 
 @router.post("/orders/updated")
-async def order_updated_webhook(
-    request: Request,
+def order_updated_webhook(
     db: Session = Depends(get_db),
     webhook_data: dict = Depends(verify_shopify_webhook),
 ):
-    """Handle Shopify orders/updated webhook (refunds, status changes, etc.)."""
-    try:
-        return await _handle_order_event(webhook_data, db, event_type="update")
-    except HTTPException:
-        raise
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to process orders/updated: {str(e)}")
+    """orders/updated (refunds, status changes, etc.)."""
+    return _handle_sync(db, webhook_data, "orders/updated", _order_event("update"))
 
 
 @router.post("/orders/cancelled")
-async def order_cancelled_webhook(
-    request: Request,
+def order_cancelled_webhook(
     db: Session = Depends(get_db),
     webhook_data: dict = Depends(verify_shopify_webhook),
 ):
-    """Handle Shopify orders/cancelled webhook."""
-    try:
-        return await _handle_order_event(webhook_data, db, event_type="cancel")
-    except HTTPException:
-        raise
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to process orders/cancelled: {str(e)}")
+    """orders/cancelled."""
+    return _handle_sync(db, webhook_data, "orders/cancelled", _order_event("cancel"))
 
+
+# ---------------------------------------------------------------------------
+# App lifecycle
+# ---------------------------------------------------------------------------
 
 @router.post("/app/scopes_update")
-async def app_scopes_update_webhook(
-    request: Request,
+def app_scopes_update_webhook(
     background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
     webhook_data: dict = Depends(verify_shopify_webhook),
@@ -361,429 +393,178 @@ async def app_scopes_update_webhook(
     so we update merchant.scope directly (no Shopify round-trip) and, the first
     time read_orders appears, provision order access (webhooks + backfill).
     """
-    import logging
-    logger = logging.getLogger(__name__)
 
-    shop_domain = webhook_data["shop_domain"]
+    def work(db: Session, store: ShopifyStore, payload: dict) -> dict:
+        # `current` is the list of scope handles now granted. Tolerate both an
+        # array and a comma-separated string across API versions.
+        current = payload.get("current", [])
+        if isinstance(current, str):
+            current = current.split(",")
+        _changed, newly_granted = apply_scope_update(db, store, current)
+        if newly_granted:
+            logger.info(f"[Scopes Update] read_orders newly granted for {store.merchant_id} — provisioning")
+            background_tasks.add_task(provision_order_access_background, store.id)
+        return {"status": "success", "merchant_id": store.merchant_id, "read_orders_newly_granted": newly_granted}
+
+    return _handle_sync(db, webhook_data, "app/scopes_update", work)
+
+
+def _parse_header_time(value: Optional[str]) -> Optional[datetime]:
+    if not value:
+        return None
     try:
-        payload = json.loads(webhook_data["body"])
-    except json.JSONDecodeError as e:
-        raise HTTPException(status_code=400, detail=f"Invalid JSON: {str(e)}")
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
 
-    # Payload `current` is the list of scope handles now granted. Tolerate both
-    # an array and a comma-separated string for safety across API versions.
-    current = payload.get("current", [])
-    if isinstance(current, str):
-        current = current.split(",")
 
-    merchant = db.query(ShopifyStore).filter(
-        ShopifyStore.shop_domain == shop_domain,
-        ShopifyStore.is_active == 1,
-    ).first()
+def _uninstall_work(triggered_at: Optional[datetime]) -> Callable[[Session, ShopifyStore, dict], dict]:
+    def work(db: Session, store: ShopifyStore, payload: dict) -> dict:
+        # A delayed/retried uninstall must not undo a reinstall that happened
+        # after it: OAuth sets a fresh token (bumping updated_at) and is_active.
+        # A reinstall always clears needs_reauth; a refresh Shopify rejected
+        # after the uninstall sets it (and bumps updated_at too), so that
+        # store is not reinstalled and the uninstall must still apply.
+        if (triggered_at and store.is_active == 1 and not store.needs_reauth
+                and store.updated_at and store.updated_at > triggered_at):
+            logger.warning(f"[Uninstalled] {store.merchant_id}: store changed at {store.updated_at.isoformat()}, "
+                           f"after this uninstall ({triggered_at.isoformat()}); treating as reinstalled, ignored")
+            return {"status": "ignored", "reason": "reinstalled_since", "merchant_id": store.merchant_id}
+        return _uninstall_store(db, store, payload)
 
-    if not merchant:
-        logger.warning(f"[Scopes Update] No active merchant for shop: {shop_domain}")
-        return {"status": "success", "message": "No matching merchant", "shop_domain": shop_domain}
+    return work
 
-    _changed, newly_granted = apply_scope_update(db, merchant, current)
-    if newly_granted:
-        logger.info(f"[Scopes Update] read_orders newly granted for {merchant.merchant_id} — provisioning")
-        background_tasks.add_task(provision_order_access_background, merchant.id)
 
-    return {
-        "status": "success",
-        "shop_domain": shop_domain,
-        "merchant_id": merchant.merchant_id,
-        "read_orders_newly_granted": newly_granted,
-    }
+def _uninstall_store(db: Session, store: ShopifyStore, payload: dict) -> dict:
+    """Shopify revokes the token and deletes our subscriptions on uninstall.
+    Mirror that locally; product/order data stays until shop/redact (48h)."""
+    store.is_active = 0
+    clear_tokens(store)  # revoked by Shopify; never use it again
+    webhooks_deactivated = db.query(Webhook).filter(Webhook.store_id == store.id).update(
+        {"is_active": 0}, synchronize_session=False
+    )
+    db.commit()
+    logger.info(f"[Uninstalled] {store.merchant_id}: store deactivated, token cleared, "
+                f"{webhooks_deactivated} webhook rows deactivated")
+    return {"status": "success", "merchant_id": store.merchant_id}
+
+
+@router.post("/app/uninstalled")
+def app_uninstalled_webhook(
+    db: Session = Depends(get_db),
+    webhook_data: dict = Depends(verify_shopify_webhook),
+):
+    """app/uninstalled — mark the store inactive and clear its token."""
+    triggered_at = _parse_header_time(webhook_data.get("triggered_at"))
+    return _handle_sync(db, webhook_data, "app/uninstalled", _uninstall_work(triggered_at), active_only=False)
+
+
+# ---------------------------------------------------------------------------
+# Compliance (GDPR/CCPA). Must 200 on receipt; 401 on bad HMAC (dependency).
+# Stores are looked up regardless of is_active: shop/redact arrives 48h after
+# app/uninstalled has already deactivated the store.
+# ---------------------------------------------------------------------------
+
+def _customer_data_request(db: Session, store: ShopifyStore, payload: dict) -> dict:
+    logger.info(
+        f"[GDPR] Customer data request for merchant_id={store.merchant_id}: "
+        f"shop_id={payload.get('shop_id')}, customer_id={(payload.get('customer') or {}).get('id')}, "
+        f"orders_requested={payload.get('orders_requested', [])}"
+    )
+    # TODO: export customer data to the store owner within 30 days. We hold no
+    # customer PII (Level 1 attestation); attributed orders are the only link.
+    return {"status": "success", "message": "Customer data request acknowledged"}
+
+
+def _customer_redact(db: Session, store: ShopifyStore, payload: dict) -> dict:
+    customer_id = (payload.get("customer") or {}).get("id")
+    orders_to_redact = payload.get("orders_to_redact") or []
+    logger.info(f"[GDPR] Customer redact for merchant_id={store.merchant_id}: "
+                f"customer_id={customer_id}, orders={orders_to_redact}")
+    deleted = 0
+    if orders_to_redact:
+        # The only customer-linked rows we hold are agent-attributed orders.
+        deleted = db.query(Order).filter(
+            Order.shopify_order_id.in_(orders_to_redact),
+            Order.store_id == store.id,
+        ).delete(synchronize_session=False)
+        db.commit()
+    logger.info(f"[GDPR] Deleted {deleted} orders for customer redact")
+    return {"status": "success", "message": "Customer redact request acknowledged", "customer_id": customer_id}
+
+
+def _shop_redact(db: Session, store: ShopifyStore, payload: dict) -> dict:
+    logger.info(f"[GDPR] Shop redact for merchant_id={store.merchant_id}, shop_id={payload.get('shop_id')}")
+    # products.merchant_id is the VARCHAR tenant id — compare with
+    # store.merchant_id, never the integer store.id (fixed in 2e7c541).
+    products_redacted = db.query(Product).filter(
+        Product.merchant_id == store.merchant_id
+    ).update({
+        "is_deleted": 1,
+        "status": "redacted",
+        "deleted_at": datetime.now(UTC),
+    })
+    # Hard-delete attributed orders — the PCD attestation says we erase order
+    # data on uninstall.
+    orders_deleted = delete_orders_for_merchant(db, store.id)
+    db.query(Webhook).filter(Webhook.store_id == store.id).update({"is_active": 0})
+    store.is_active = 0
+    clear_tokens(store)
+    db.commit()
+    logger.info(f"[GDPR] Shop redact complete: {products_redacted} products redacted, {orders_deleted} orders deleted")
+    return {"status": "success", "message": "Shop redact request processed"}
+
+
+_COMPLIANCE_HANDLERS = {
+    "customers/data_request": _customer_data_request,
+    "customers/redact": _customer_redact,
+    "shop/redact": _shop_redact,
+}
 
 
 @router.post("/compliance")
-async def compliance_webhook_router(
-    request: Request,
+def compliance_webhook_router(
     db: Session = Depends(get_db),
-    webhook_data: dict = Depends(verify_shopify_webhook)
+    webhook_data: dict = Depends(verify_shopify_webhook),
 ):
     """
-    Router for all compliance webhooks (GDPR/CCPA)
-    Routes to the appropriate handler based on X-Shopify-Topic header
-    This endpoint handles all three compliance topics in one place for Shopify App Specific Webhooks
-    
-    Per Shopify requirements:
-    - Must handle POST requests with JSON body and Content-Type: application/json
-    - Must return 200 series status code to acknowledge receipt
-    - Must return 401 if HMAC signature is invalid (handled by verify_shopify_webhook dependency)
+    Single endpoint for all compliance topics (shopify.app.toml
+    compliance_topics), routed on X-Shopify-Topic.
     """
-    import logging
-    logger = logging.getLogger(__name__)
-    
-    try:
-        topic = webhook_data.get("topic")
-        shop_domain = webhook_data.get("shop_domain", "test.myshopify.com")
-        
-        # Validate topic is present
-        if not topic:
-            logger.error("[GDPR] Compliance webhook missing topic")
-            raise HTTPException(
-                status_code=400,
-                detail="Missing webhook topic"
-            )
-        
-        # Parse JSON body
-        try:
-            request_data = json.loads(webhook_data["body"])
-        except json.JSONDecodeError as e:
-            logger.error(f"[GDPR] Invalid JSON in compliance webhook body: {str(e)}")
-            raise HTTPException(
-                status_code=400,
-                detail=f"Invalid JSON in webhook body: {str(e)}"
-            )
-        
-        # Route to the appropriate handler based on topic
-        if topic == "customers/data_request":
-            # Handle customers/data_request
-            # Per Shopify: Contains customer ID, email, phone, and orders_requested array
-            logger.info(f"[GDPR] Customer data request received from shop: {shop_domain}")
-            logger.info(f"[GDPR] Request details: shop_id={request_data.get('shop_id')}, "
-                       f"customer_id={request_data.get('customer', {}).get('id')}, "
-                       f"email={request_data.get('customer', {}).get('email')}, "
-                       f"orders_requested={request_data.get('orders_requested', [])}")
-            
-            merchant = db.query(ShopifyStore).filter(
-                ShopifyStore.shop_domain == shop_domain
-            ).first()
-            
-            if merchant:
-                logger.info(f"[GDPR] Data request for merchant_id: {merchant.merchant_id}")
-                # TODO: Export customer data and provide to store owner within 30 days
-            
-            # Acknowledge receipt - Shopify expects 200 response
-            return {
-                "status": "success",
-                "message": "Customer data request acknowledged",
-                "shop_domain": shop_domain
-            }
-            
-        elif topic == "customers/redact":
-            # Handle customers/redact
-            # Per Shopify: Contains customer ID, email, phone, and orders_to_redact array
-            customer_id = request_data.get('customer', {}).get('id')
-            customer_email = request_data.get('customer', {}).get('email')
-            orders_to_redact = request_data.get('orders_to_redact', [])
-
-            logger.info(f"[GDPR] Customer redact request received from shop: {shop_domain}")
-            logger.info(f"[GDPR] Customer to redact: id={customer_id}, email={customer_email}, orders={orders_to_redact}")
-
-            merchant = db.query(ShopifyStore).filter(
-                ShopifyStore.shop_domain == shop_domain
-            ).first()
-
-            if merchant:
-                logger.info(f"[GDPR] Processing redact for merchant_id: {merchant.merchant_id}")
-                # We don't store customer PII (Level 1 attestation). The only
-                # customer-linked records we hold are agent-attributed orders
-                # via shopify_order_id; delete any that match the redact list.
-                from app.models import Order
-                if orders_to_redact:
-                    deleted = db.query(Order).filter(
-                        Order.shopify_order_id.in_(orders_to_redact),
-                        Order.store_id == merchant.id,
-                    ).delete(synchronize_session=False)
-                    db.commit()
-                    logger.info(f"[GDPR] Deleted {deleted} orders for customer redact")
-
-            # Acknowledge receipt - Shopify expects 200 response
-            return {
-                "status": "success",
-                "message": "Customer redact request acknowledged",
-                "shop_domain": shop_domain,
-                "customer_id": customer_id
-            }
-            
-        elif topic == "shop/redact":
-            # Handle shop/redact
-            # Per Shopify: Sent 48 hours after app uninstall, contains shop_id and shop_domain
-            shop_id = request_data.get('shop_id')
-            logger.info(f"[GDPR] Shop redact request received for shop: {shop_domain}, shop_id: {shop_id}")
-            
-            merchant = db.query(ShopifyStore).filter(
-                ShopifyStore.shop_domain == shop_domain
-            ).first()
-            
-            if merchant:
-                from app.models import Product, Webhook
-                logger.info(f"[GDPR] Marking merchant as inactive and clearing data: {merchant.merchant_id}")
-
-                # Soft delete products associated with this merchant
-                products_deleted = db.query(Product).filter(
-                    Product.merchant_id == merchant.merchant_id
-                ).update({
-                    "is_deleted": 1,
-                    "status": "redacted",
-                    "deleted_at": datetime.now(timezone.utc)
-                })
-
-                # Hard-delete attributed orders — no soft-delete pattern here,
-                # the PCD attestation says we erase order data on uninstall.
-                orders_deleted = delete_orders_for_merchant(db, merchant.id)
-
-                # Mark webhooks as inactive
-                db.query(Webhook).filter(
-                    Webhook.store_id == merchant.id
-                ).update({"is_active": 0})
-
-                # Mark merchant as inactive and clear sensitive data
-                merchant.is_active = 0
-                merchant.access_token = None  # Clear the access token
-                db.commit()
-
-                logger.info(
-                    f"[GDPR] Shop redact complete: {products_deleted} products marked as redacted, "
-                    f"{orders_deleted} orders deleted"
-                )
-            
-            # Acknowledge receipt - Shopify expects 200 response
-            return {
-                "status": "success",
-                "message": "Shop redact request processed",
-                "shop_domain": shop_domain
-            }
-        else:
-            logger.warning(f"[GDPR] Unknown compliance webhook topic: {topic}")
-            raise HTTPException(
-                status_code=400,
-                detail=f"Unknown compliance webhook topic: {topic}"
-            )
-            
-    except json.JSONDecodeError as e:
-        logger.error(f"[GDPR] Invalid JSON in compliance webhook: {str(e)}")
-        raise HTTPException(
-            status_code=400,
-            detail=f"Invalid JSON in webhook body: {str(e)}"
-        )
-    except HTTPException:
-        # Re-raise HTTP exceptions (including 401 from HMAC verification)
-        raise
-    except Exception as e:
-        logger.error(f"[GDPR] Error processing compliance webhook: {str(e)}")
-        # Still return 200 to acknowledge receipt even if processing failed
-        # Shopify expects 200 response for compliance webhooks
-        return {
-            "status": "error",
-            "message": "Compliance webhook received but processing failed",
-            "shop_domain": webhook_data.get("shop_domain", "unknown"),
-            "error": str(e)
-        }
+    topic = webhook_data.get("topic")
+    handler = _COMPLIANCE_HANDLERS.get(topic or "")
+    if handler is None:
+        logger.warning(f"[GDPR] Unknown compliance webhook topic: {topic!r}; acked")
+        return {"status": "ignored", "reason": "unknown_topic", "topic": topic}
+    return _handle_sync(db, webhook_data, topic, handler, active_only=False)
 
 
 @router.post("/customers/data_request")
-async def customers_data_request_webhook(
-    request: Request,
+def customers_data_request_webhook(
     db: Session = Depends(get_db),
-    webhook_data: dict = Depends(verify_shopify_webhook)
+    webhook_data: dict = Depends(verify_shopify_webhook),
 ):
-    """
-    Handle Shopify customers/data_request webhook (GDPR compliance)
-
-    Triggered when a customer requests their data.
-    This endpoint acknowledges the request. The actual data export
-    should be handled according to your data retention policies.
-    """
-    import logging
-    logger = logging.getLogger(__name__)
-
-    try:
-        shop_domain = webhook_data["shop_domain"]
-        request_data = json.loads(webhook_data["body"])
-
-        # Log the data request for compliance tracking
-        logger.info(f"[GDPR] Customer data request received from shop: {shop_domain}")
-        logger.info(f"[GDPR] Request details: shop_id={request_data.get('shop_id')}, "
-                   f"shop_domain={request_data.get('shop_domain')}, "
-                   f"customer_id={request_data.get('customer', {}).get('id')}, "
-                   f"email={request_data.get('customer', {}).get('email')}")
-
-        # Find merchant by shop domain
-        merchant = db.query(ShopifyStore).filter(
-            ShopifyStore.shop_domain == shop_domain
-        ).first()
-
-        if merchant:
-            logger.info(f"[GDPR] Data request for merchant_id: {merchant.merchant_id}")
-
-        # Acknowledge receipt - Shopify expects a 200 response
-        # Actual data gathering would happen async based on your policies
-        return {
-            "status": "success",
-            "message": "Customer data request acknowledged",
-            "shop_domain": shop_domain
-        }
-
-    except json.JSONDecodeError as e:
-        logger.error(f"[GDPR] Invalid JSON in customers/data_request webhook: {str(e)}")
-        raise HTTPException(
-            status_code=400,
-            detail=f"Invalid JSON in webhook body: {str(e)}"
-        )
-    except Exception as e:
-        logger.error(f"[GDPR] Error processing customers/data_request webhook: {str(e)}")
-        raise HTTPException(
-            status_code=500,
-            detail=f"Failed to process webhook: {str(e)}"
-        )
+    """customers/data_request (GDPR)."""
+    return _handle_sync(db, webhook_data, "customers/data_request", _customer_data_request, active_only=False)
 
 
 @router.post("/customers/redact")
-async def customers_redact_webhook(
-    request: Request,
+def customers_redact_webhook(
     db: Session = Depends(get_db),
-    webhook_data: dict = Depends(verify_shopify_webhook)
+    webhook_data: dict = Depends(verify_shopify_webhook),
 ):
-    """
-    Handle Shopify customers/redact webhook (GDPR compliance)
-
-    Triggered when a store owner requests deletion of customer data,
-    or when a customer requests deletion of their data.
-    """
-    import logging
-    logger = logging.getLogger(__name__)
-
-    try:
-        shop_domain = webhook_data["shop_domain"]
-        request_data = json.loads(webhook_data["body"])
-
-        customer_id = request_data.get('customer', {}).get('id')
-        customer_email = request_data.get('customer', {}).get('email')
-        orders_to_redact = request_data.get('orders_to_redact', [])
-
-        logger.info(f"[GDPR] Customer redact request received from shop: {shop_domain}")
-        logger.info(f"[GDPR] Customer to redact: id={customer_id}, email={customer_email}, orders={orders_to_redact}")
-
-        # Find merchant by shop domain
-        merchant = db.query(ShopifyStore).filter(
-            ShopifyStore.shop_domain == shop_domain
-        ).first()
-
-        if merchant:
-            logger.info(f"[GDPR] Processing redact for merchant_id: {merchant.merchant_id}")
-            # We don't store customer PII; the only customer-linked records
-            # are agent-attributed orders. Delete any that match the redact
-            # list (Shopify provides the list of order IDs to redact).
-            from app.models import Order
-            if orders_to_redact:
-                deleted = db.query(Order).filter(
-                    Order.shopify_order_id.in_(orders_to_redact),
-                    Order.store_id == merchant.id,
-                ).delete(synchronize_session=False)
-                db.commit()
-                logger.info(f"[GDPR] Deleted {deleted} orders for customer redact")
-
-        # Acknowledge receipt - Shopify expects a 200 response
-        return {
-            "status": "success",
-            "message": "Customer redact request acknowledged",
-            "shop_domain": shop_domain,
-            "customer_id": customer_id
-        }
-
-    except json.JSONDecodeError as e:
-        logger.error(f"[GDPR] Invalid JSON in customers/redact webhook: {str(e)}")
-        raise HTTPException(
-            status_code=400,
-            detail=f"Invalid JSON in webhook body: {str(e)}"
-        )
-    except Exception as e:
-        logger.error(f"[GDPR] Error processing customers/redact webhook: {str(e)}")
-        raise HTTPException(
-            status_code=500,
-            detail=f"Failed to process webhook: {str(e)}"
-        )
+    """customers/redact (GDPR)."""
+    return _handle_sync(db, webhook_data, "customers/redact", _customer_redact, active_only=False)
 
 
 @router.post("/shop/redact")
-async def shop_redact_webhook(
-    request: Request,
+def shop_redact_webhook(
     db: Session = Depends(get_db),
-    webhook_data: dict = Depends(verify_shopify_webhook)
+    webhook_data: dict = Depends(verify_shopify_webhook),
 ):
-    """
-    Handle Shopify shop/redact webhook (GDPR compliance)
-
-    Triggered 48 hours after a store owner uninstalls the app.
-    This is the signal to delete all data associated with this shop.
-    """
-    import logging
-    logger = logging.getLogger(__name__)
-
-    try:
-        shop_domain = webhook_data["shop_domain"]
-        request_data = json.loads(webhook_data["body"])
-
-        shop_id = request_data.get('shop_id')
-
-        logger.info(f"[GDPR] Shop redact request received for shop: {shop_domain}, shop_id: {shop_id}")
-
-        # Find merchant by shop domain
-        merchant = db.query(ShopifyStore).filter(
-            ShopifyStore.shop_domain == shop_domain
-        ).first()
-
-        if merchant:
-            logger.info(f"[GDPR] Marking merchant as inactive and clearing data: {merchant.merchant_id}")
-
-            # Soft delete products associated with this merchant
-            products_deleted = db.query(Product).filter(
-                Product.merchant_id == merchant.merchant_id
-            ).update({
-                "is_deleted": 1,
-                "status": "redacted",
-                "deleted_at": datetime.now(timezone.utc)
-            })
-
-            # Hard-delete attributed orders — PCD attestation says we erase
-            # order data on uninstall.
-            orders_deleted = delete_orders_for_merchant(db, merchant.id)
-
-            # Mark webhooks as inactive
-            from app.models import Webhook
-            db.query(Webhook).filter(
-                Webhook.store_id == merchant.id
-            ).update({"is_active": 0})
-
-            # Mark merchant as inactive and clear sensitive data
-            merchant.is_active = 0
-            merchant.access_token = None  # Clear the access token
-
-            db.commit()
-
-            logger.info(
-                f"[GDPR] Shop redact complete: {products_deleted} products marked as redacted, "
-                f"{orders_deleted} orders deleted"
-            )
-
-        # Acknowledge receipt - Shopify expects a 200 response
-        return {
-            "status": "success",
-            "message": "Shop redact request processed",
-            "shop_domain": shop_domain
-        }
-
-    except json.JSONDecodeError as e:
-        logger.error(f"[GDPR] Invalid JSON in shop/redact webhook: {str(e)}")
-        raise HTTPException(
-            status_code=400,
-            detail=f"Invalid JSON in webhook body: {str(e)}"
-        )
-    except Exception as e:
-        logger.error(f"[GDPR] Error processing shop/redact webhook: {str(e)}")
-        # Still return 200 to acknowledge receipt even if processing failed
-        # Shopify expects 200 response for compliance webhooks
-        return {
-            "status": "error",
-            "message": "Shop redact request received but processing failed",
-            "shop_domain": shop_domain,
-            "error": str(e)
-        }
+    """shop/redact (GDPR) — 48h after uninstall: erase this shop's data."""
+    return _handle_sync(db, webhook_data, "shop/redact", _shop_redact, active_only=False)
 
 
 @router.get("/")
@@ -807,6 +588,11 @@ async def webhook_info():
                 "topic": "products/delete",
                 "endpoint": "/api/webhooks/products/delete",
                 "description": "Triggered when a product is deleted"
+            },
+            {
+                "topic": "app/uninstalled",
+                "endpoint": "/api/webhooks/app/uninstalled",
+                "description": "Marks the store inactive and clears its token"
             },
             {
                 "topic": "customers/data_request",
@@ -861,14 +647,17 @@ async def register_webhooks_endpoint(
             detail="ShopifyStore not found or not active"
         )
 
-    if not merchant.access_token:
+    if not has_stored_token(merchant):
         raise HTTPException(
             status_code=400,
             detail="ShopifyStore has no access token. Complete OAuth first."
         )
 
+    # Outside the try: TokenNeedsReauth/TokenRefreshUnavailable must reach the
+    # app's handlers (409/503), not the generic 500 below.
+    access_token = await aget_store_access_token(db, merchant)
     try:
-        results = await register_webhooks(merchant.shop_domain, merchant.access_token, db, merchant.id)
+        results = await register_webhooks(merchant.shop_domain, access_token, db, merchant.id)
 
         return {
             "status": "success",
@@ -908,14 +697,17 @@ async def list_webhooks_endpoint(
             detail="ShopifyStore not found or not active"
         )
 
-    if not merchant.access_token:
+    if not has_stored_token(merchant):
         raise HTTPException(
             status_code=400,
             detail="ShopifyStore has no access token. Complete OAuth first."
         )
 
+    # Outside the try: TokenNeedsReauth/TokenRefreshUnavailable must reach the
+    # app's handlers (409/503), not the generic 500 below.
+    access_token = await aget_store_access_token(db, merchant)
     try:
-        webhooks = await list_webhooks(merchant.shop_domain, merchant.access_token)
+        webhooks = await list_webhooks(merchant.shop_domain, access_token)
 
         return {
             "status": "success",
@@ -960,14 +752,17 @@ async def delete_webhook_endpoint(
             detail="ShopifyStore not found or not active"
         )
 
-    if not merchant.access_token:
+    if not has_stored_token(merchant):
         raise HTTPException(
             status_code=400,
             detail="ShopifyStore has no access token. Complete OAuth first."
         )
 
+    # Outside the try: TokenNeedsReauth/TokenRefreshUnavailable must reach the
+    # app's handlers (409/503), not the generic 500 below.
+    access_token = await aget_store_access_token(db, merchant)
     try:
-        await delete_webhook(merchant.shop_domain, merchant.access_token, webhook_id, db)
+        await delete_webhook(merchant.shop_domain, access_token, webhook_id, db)
 
         return {
             "status": "success",
@@ -1011,14 +806,17 @@ async def sync_webhooks_endpoint(
             detail="ShopifyStore not found or not active"
         )
 
-    if not merchant.access_token:
+    if not has_stored_token(merchant):
         raise HTTPException(
             status_code=400,
             detail="ShopifyStore has no access token. Complete OAuth first."
         )
 
+    # Outside the try: TokenNeedsReauth/TokenRefreshUnavailable must reach the
+    # app's handlers (409/503), not the generic 500 below.
+    access_token = await aget_store_access_token(db, merchant)
     try:
-        sync_results = await sync_webhooks(merchant.shop_domain, merchant.access_token, db, merchant.id)
+        sync_results = await sync_webhooks(merchant.shop_domain, access_token, db, merchant.id)
 
         return {
             **sync_results,

@@ -1,40 +1,27 @@
-from contextlib import asynccontextmanager
-from fastapi import FastAPI, Request
-from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
-from fastapi.openapi.utils import get_openapi
-from app.database import engine, Base
-from app.routers import oauth, shopify_data, webhooks, variants, sync, admin_app, custom_app, orders
-from app.config import settings
-from app.services.scheduler import start_scheduler, stop_scheduler
-from sqlalchemy import text
+import asyncio
 import logging
 import secrets
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.openapi.utils import get_openapi
+from fastapi.responses import JSONResponse
+
+from app.config import settings
+from app.database import engine
+from app.routers import admin_app, custom_app, oauth, orders, shopify_data, sync, variants, webhooks
+from app.schema import ensure_schema
+from app.services.scheduler import start_scheduler, stop_scheduler
+from app.services.shopify_tokens import register_token_error_handlers
 
 # Configure logging
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-# Create schema if it doesn't exist
-with engine.connect() as conn:
-    conn.execute(text("CREATE SCHEMA IF NOT EXISTS shopify_sync"))
-    conn.commit()
-
-# Create database tables
-Base.metadata.create_all(bind=engine)
-
-# Ensure unique constraint on shopify_product_id exists — create_all won't add
-# this to an existing table if it was missing from the original schema.
-with engine.connect() as conn:
-    try:
-        conn.execute(text(
-            "CREATE UNIQUE INDEX IF NOT EXISTS uq_products_shopify_product_id "
-            "ON shopify_sync.products (shopify_product_id)"
-        ))
-        conn.commit()
-    except Exception as e:
-        conn.rollback()
-        logger.warning(f"Could not ensure products unique index (may already exist): {e}")
+# Tables, plus columns/indexes create_all() can't add (migrations/007, 008).
+# Catalog-checked first, so a current database takes no DDL locks at startup.
+ensure_schema(engine)
 
 
 @asynccontextmanager
@@ -43,6 +30,13 @@ async def lifespan(app: FastAPI):
     FastAPI lifespan event handler - manages startup and shutdown events
     """
     # Startup
+    if settings.ENABLE_EMBEDDINGS:
+        # Initialise Vertex in the background so the first products/* webhook
+        # doesn't pay model init inside its 5s Shopify budget. Not awaited:
+        # startup must not depend on Vertex being reachable.
+        from app.services.product_sync import get_embedding_service
+        asyncio.get_running_loop().run_in_executor(None, get_embedding_service)
+
     if settings.ENABLE_SCHEDULER:
         logger.info("Starting scheduler for daily product reconciliation")
         start_scheduler()
@@ -68,6 +62,9 @@ app = FastAPI(
         "persistAuthorization": True  # Remember authorization between page refreshes
     }
 )
+
+register_token_error_handlers(app)
+
 
 # Define security schemes for Swagger UI
 # This adds "Authorize" button in Swagger UI to input headers
@@ -114,6 +111,7 @@ def custom_openapi():
         "/api/webhooks/orders/updated",
         "/api/webhooks/orders/cancelled",
         "/api/webhooks/app/scopes_update",
+        "/api/webhooks/app/uninstalled",
         "/api/webhooks/compliance",  # Single endpoint for all compliance webhooks
         "/api/webhooks/customers/data_request",
         "/api/webhooks/customers/redact",
@@ -202,6 +200,7 @@ async def api_key_middleware(request: Request, call_next):
         "/api/webhooks/orders/updated",
         "/api/webhooks/orders/cancelled",
         "/api/webhooks/app/scopes_update",
+        "/api/webhooks/app/uninstalled",
         "/api/webhooks/compliance",  # Single endpoint for all compliance webhooks
         "/api/webhooks/customers/data_request",
         "/api/webhooks/customers/redact",

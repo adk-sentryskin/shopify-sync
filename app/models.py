@@ -1,9 +1,10 @@
-from sqlalchemy import Column, Integer, String, DateTime, Text, BigInteger, ForeignKey, Numeric
-from sqlalchemy.sql import func
+from pgvector.sqlalchemy import Vector
+from sqlalchemy import BigInteger, Column, DateTime, ForeignKey, Index, Integer, Numeric, String, Text, UniqueConstraint
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.hybrid import hybrid_property
 from sqlalchemy.orm import relationship
-from sqlalchemy.dialects.postgresql import JSONB
-from pgvector.sqlalchemy import Vector
+from sqlalchemy.sql import func
+
 from app.database import Base
 from app.utils.encryption import get_encryption
 
@@ -20,6 +21,28 @@ class ShopifyStore(Base):
     is_active = Column(Integer, default=1)
     created_at = Column(DateTime(timezone=True), server_default=func.now())
     updated_at = Column(DateTime(timezone=True), onupdate=func.now())
+
+    # Expiring offline tokens (migrations/008). NULL expiry = a legacy
+    # non-expiring token (or a merchant's custom-app token, which we can't refresh).
+    _refresh_token = Column("refresh_token", Text, nullable=True)  # Stored encrypted
+    access_token_expires_at = Column(DateTime(timezone=True), nullable=True)
+    refresh_token_expires_at = Column(DateTime(timezone=True), nullable=True)
+    token_source = Column(String(20), nullable=True)  # 'oauth' | 'custom_app' | NULL (unknown, pre-008)
+    needs_reauth = Column(Integer, nullable=False, default=0, server_default="0")
+
+    @hybrid_property
+    def refresh_token(self) -> str:
+        """Decrypted refresh token, or None (absent or undecryptable)."""
+        if not self._refresh_token:
+            return None
+        try:
+            return get_encryption().decrypt(self._refresh_token)
+        except Exception:
+            return None
+
+    @refresh_token.setter
+    def refresh_token(self, value: str):
+        self._refresh_token = get_encryption().encrypt(value) if value else None
 
     @hybrid_property
     def access_token(self) -> str:
@@ -87,6 +110,12 @@ class Product(Base):
 
     # Vector Embedding for Semantic Search
     embedding = Column(Vector(768), nullable=True)  # 768-dim embedding from Vertex AI text-embedding-004
+    # sha256 of the text `embedding` was generated from (prepare_product_text),
+    # written by the webhook path. Lets a webhook skip re-embedding when only
+    # price/inventory changed, and retry when an earlier attempt timed out
+    # ('' = stale). NULL = unknown (legacy rows / bulk sync): fall back to
+    # comparing the text derived from raw_data. migrations/007.
+    embedding_text_hash = Column(String(64), nullable=True)
 
     # Soft Delete Fields
     is_deleted = Column(Integer, default=0)  # 0=active, 1=soft deleted
@@ -206,3 +235,34 @@ class Webhook(Base):
 
     def __repr__(self):
         return f"<Webhook(topic={self.topic}, merchant_id={self.merchant_id}, shopify_webhook_id={self.shopify_webhook_id})>"
+
+
+class WebhookDelivery(Base):
+    """
+    One row per Shopify webhook delivery we have claimed for processing.
+
+    Shopify delivers at-least-once and retries with the same
+    X-Shopify-Webhook-Id, so an atomic INSERT ... ON CONFLICT on webhook_id is
+    the dedupe gate: only the request whose claim lands does the work. Rows are
+    pruned after 7 days by the scheduler (Shopify's retry window is 4 hours).
+    Schema: migrations/006_add_webhook_deliveries.sql.
+    """
+    __tablename__ = "webhook_deliveries"
+    __table_args__ = (
+        UniqueConstraint("webhook_id", name="uq_webhook_deliveries_webhook_id"),
+        Index("idx_webhook_deliveries_received_at", "received_at"),
+        {'schema': 'shopify_sync'},
+    )
+
+    id = Column(BigInteger, primary_key=True, autoincrement=True)
+    webhook_id = Column(String(255), nullable=False)
+    topic = Column(String(100), nullable=False)
+    shop_domain = Column(String(255), nullable=False)
+    received_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    # In flight from claimed_at until processed_at is set; a stale in-flight
+    # claim (owner died) can be re-claimed — see app.services.webhook_deliveries.
+    claimed_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    processed_at = Column(DateTime(timezone=True), nullable=True)
+
+    def __repr__(self):
+        return f"<WebhookDelivery(webhook_id={self.webhook_id}, topic={self.topic})>"

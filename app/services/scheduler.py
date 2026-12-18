@@ -5,17 +5,19 @@ This module handles automatic daily reconciliation of products
 to ensure data consistency between Shopify and the local database.
 """
 
+import asyncio
+import logging
+from typing import Dict
+
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
-from datetime import datetime, timezone
-from typing import Dict, List
-import asyncio
-from sqlalchemy.orm import Session
+
 from app.database import SessionLocal
 from app.models import ShopifyStore
 from app.services.order_persistence import prune_orders
 from app.services.product_reconciliation import reconcile_products
-import logging
+from app.services.shopify_tokens import aget_store_access_token, has_stored_token
+from app.services.webhook_deliveries import DELIVERY_RETENTION_DAYS, prune_webhook_deliveries
 
 # Configure logging
 logging.basicConfig(level=logging.INFO)
@@ -45,7 +47,7 @@ async def run_daily_reconciliation_for_merchant(merchant_id: int):
             logger.warning(f"[Scheduler] ShopifyStore {merchant_id} not found or inactive")
             return
 
-        if not merchant.access_token:
+        if not has_stored_token(merchant):
             logger.warning(f"[Scheduler] ShopifyStore {merchant.merchant_id} has no access token")
             return
 
@@ -56,7 +58,7 @@ async def run_daily_reconciliation_for_merchant(merchant_id: int):
             db=db,
             merchant=merchant,
             shop_domain=merchant.shop_domain,
-            access_token=merchant.access_token,
+            access_token=await aget_store_access_token(db, merchant),
             mark_deleted=False  # Don't auto-delete on scheduled runs
         )
 
@@ -106,7 +108,7 @@ async def run_daily_reconciliation_for_all_merchants():
 
         # Run reconciliation for each merchant
         for merchant in merchants:
-            if merchant.access_token:
+            if has_stored_token(merchant):
                 try:
                     await run_daily_reconciliation_for_merchant(merchant.id)
                     # Small delay between merchants to avoid overloading
@@ -145,6 +147,24 @@ async def run_daily_order_prune():
         db.close()
 
 
+def _prune_webhook_deliveries_blocking() -> int:
+    db = SessionLocal()
+    try:
+        return prune_webhook_deliveries(db, DELIVERY_RETENTION_DAYS)
+    finally:
+        db.close()
+
+
+async def run_daily_webhook_delivery_prune():
+    """Delete webhook dedupe rows older than 7 days. Shopify retries a delivery
+    for up to 4 hours, so a week is ample; this only bounds table growth."""
+    try:
+        deleted = await asyncio.to_thread(_prune_webhook_deliveries_blocking)
+        logger.info(f"[Scheduler] Webhook delivery prune complete: {deleted} rows deleted")
+    except Exception as e:
+        logger.error(f"[Scheduler] Webhook delivery prune failed: {str(e)}")
+
+
 def start_scheduler():
     """
     Start the APScheduler with daily reconciliation + order prune jobs.
@@ -181,10 +201,19 @@ def start_scheduler():
         max_instances=1,
     )
 
+    scheduler.add_job(
+        run_daily_webhook_delivery_prune,
+        trigger=CronTrigger(hour=3, minute=30, timezone='UTC'),
+        id='daily_webhook_delivery_prune',
+        name='Daily Webhook Delivery Dedupe Prune (7-day)',
+        replace_existing=True,
+        max_instances=1,
+    )
+
     scheduler.start()
     logger.info(
         "[Scheduler] Started — Daily reconciliation at 2:00 AM UTC, "
-        "order prune at 3:00 AM UTC"
+        "order prune at 3:00 AM UTC, webhook delivery prune at 3:30 AM UTC"
     )
 
     return scheduler

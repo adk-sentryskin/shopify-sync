@@ -1,11 +1,14 @@
-from fastapi import APIRouter, Depends, HTTPException, Query, Path
+from typing import Optional
+
+from fastapi import APIRouter, Depends, HTTPException, Path, Query
 from sqlalchemy.orm import Session
-from typing import Dict, Optional
+
 from app.database import get_db
-from app.models import ShopifyStore
 from app.middleware.auth import get_merchant_from_header
-from app.services.shopify_oauth import ShopifyOAuth
+from app.models import ShopifyStore
 from app.services.product_sync import sync_products, sync_single_product
+from app.services.shopify_oauth import ShopifyOAuth
+from app.services.shopify_tokens import aget_store_access_token
 
 router = APIRouter(prefix="/api/products", tags=["Products"])
 shopify_oauth = ShopifyOAuth()
@@ -30,6 +33,9 @@ async def get_products(
         - since_id: Get products after this ID (for pagination)
         - fields: Comma-separated fields (e.g., "id,title,variants,images")
     """
+    # Outside the try: TokenNeedsReauth/TokenRefreshUnavailable must reach the
+    # app's handlers (409/503), not the generic 500 below.
+    access_token = await aget_store_access_token(db, merchant)
     try:
         endpoint = f"/products.json?limit={limit}"
         if since_id:
@@ -39,7 +45,7 @@ async def get_products(
 
         data = await shopify_oauth.make_shopify_request(
             shop_domain=merchant.shop_domain,
-            access_token=merchant.access_token,
+            access_token=access_token,
             endpoint=endpoint,
             method="GET"
         )
@@ -73,10 +79,13 @@ async def get_products_count(
     Headers:
         - X-ShopifyStore-Id: ShopifyStore identifier (required)
     """
+    # Outside the try: TokenNeedsReauth/TokenRefreshUnavailable must reach the
+    # app's handlers (409/503), not the generic 500 below.
+    access_token = await aget_store_access_token(None, merchant)
     try:
         data = await shopify_oauth.make_shopify_request(
             shop_domain=merchant.shop_domain,
-            access_token=merchant.access_token,
+            access_token=access_token,
             endpoint="/products/count.json",
             method="GET"
         )
@@ -113,6 +122,9 @@ async def get_product(
     Query Parameters:
         - fields: Comma-separated fields (e.g., "id,title,variants,images")
     """
+    # Outside the try: TokenNeedsReauth/TokenRefreshUnavailable must reach the
+    # app's handlers (409/503), not the generic 500 below.
+    access_token = await aget_store_access_token(db, merchant)
     try:
         endpoint = f"/products/{product_id}.json"
         if fields:
@@ -120,7 +132,7 @@ async def get_product(
 
         data = await shopify_oauth.make_shopify_request(
             shop_domain=merchant.shop_domain,
-            access_token=merchant.access_token,
+            access_token=access_token,
             endpoint=endpoint,
             method="GET"
         )

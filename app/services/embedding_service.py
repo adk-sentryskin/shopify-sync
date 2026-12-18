@@ -6,12 +6,20 @@ Uses text-embedding-004 model (768 dimensions) for high-quality multilingual emb
 """
 
 import logging
+import time
 from typing import List, Optional
 from google.cloud import aiplatform
 from vertexai.language_models import TextEmbeddingModel, TextEmbeddingInput
 from app.config import settings
 
 logger = logging.getLogger(__name__)
+
+# Batch path only (bulk sync / backfill, never a webhook): a transient Vertex
+# error (503, quota blip, dropped connection) is retried with exponential
+# backoff before the batch is given up as None. The single-text path is used
+# by webhooks under a hard timeout and is deliberately not retried.
+BATCH_MAX_ATTEMPTS = 3
+BATCH_BACKOFF_SECONDS = 1.0
 
 
 class EmbeddingService:
@@ -20,9 +28,13 @@ class EmbeddingService:
 
     Features:
     - Batch processing (up to 250 texts per request)
-    - Automatic retry with exponential backoff
-    - Cost optimization (caching, batching)
-    - Error handling and logging
+    - Bounded retry with exponential backoff for batch requests
+      (BATCH_MAX_ATTEMPTS); single-text calls are not retried
+    - Failures return None rather than raising (callers keep the old vector)
+
+    Note: calls are synchronous and the SDK applies no timeout of its own.
+    Async callers must run them off the event loop under a deadline — see
+    app.services.product_webhooks.generate_embedding_bounded.
     """
 
     def __init__(self):
@@ -131,8 +143,7 @@ class EmbeddingService:
                     for text in valid_texts
                 ]
 
-                # Generate embeddings
-                embeddings = self.model.get_embeddings(inputs)
+                embeddings = self._get_embeddings_with_retry(inputs, batch_num, total_batches)
 
                 # Map embeddings back to original batch order
                 batch_embeddings = [None] * len(batch)
@@ -150,59 +161,83 @@ class EmbeddingService:
         logger.info(f"✅ Total embeddings generated: {sum(1 for e in all_embeddings if e is not None)}/{len(texts)}")
         return all_embeddings
 
+    def _get_embeddings_with_retry(self, inputs, batch_num: int, total_batches: int):
+        for attempt in range(1, BATCH_MAX_ATTEMPTS + 1):
+            try:
+                return self.model.get_embeddings(inputs)
+            except Exception as e:
+                if attempt == BATCH_MAX_ATTEMPTS:
+                    raise
+                delay = BATCH_BACKOFF_SECONDS * (2 ** (attempt - 1))
+                logger.warning(
+                    f"Batch {batch_num}/{total_batches} attempt {attempt}/{BATCH_MAX_ATTEMPTS} "
+                    f"failed ({e}); retrying in {delay:.1f}s"
+                )
+                # Sync backoff is correct here: this runs in a worker thread
+                # (asyncio.to_thread from the bulk sync), never on the loop.
+                time.sleep(delay)  # noqa: TID251
+        return None  # unreachable
+
     def prepare_product_text(self, product_data: dict) -> str:
-        """
-        Prepare product text for embedding generation.
+        """See module-level prepare_product_text."""
+        return prepare_product_text(product_data)
 
-        Combines title, type, vendor, variant options, tags, and description
-        into a single text optimized for semantic search.
-        """
-        import re
-        parts = []
 
-        title = product_data.get('title', '').strip()
-        if title:
-            parts.append(f"Title: {title}")
+def prepare_product_text(product_data: dict) -> str:
+    """
+    Prepare product text for embedding generation.
 
-        product_type = product_data.get('product_type', '').strip()
-        if product_type:
-            parts.append(f"Type: {product_type}")
+    Combines title, type, vendor, variant options, tags, and description
+    into a single text optimized for semantic search. Price and inventory
+    are deliberately NOT included, so a price-only product update leaves
+    this text — and therefore the embedding — unchanged.
+    """
+    import re
+    parts = []
 
-        vendor = product_data.get('vendor', '').strip()
-        if vendor:
-            parts.append(f"Brand: {vendor}")
+    title = (product_data.get('title') or '').strip()
+    if title:
+        parts.append(f"Title: {title}")
 
-        # Named variant options from the top-level options array — deduplicated
-        # and labeled (e.g. "Color: Red, Blue, Green" / "Size: S, M, L").
-        # This is more informative than iterating individual variant option1/2/3.
-        for opt in product_data.get('options', []):
-            name = opt.get('name', '').strip()
-            values = [
-                v.strip() for v in opt.get('values', [])
-                if v.strip() and v.strip().lower() != 'default title'
-            ]
-            if name and values and name.lower() != 'title':
-                parts.append(f"{name}: {', '.join(values)}")
+    product_type = (product_data.get('product_type') or '').strip()
+    if product_type:
+        parts.append(f"Type: {product_type}")
 
-        tags = product_data.get('tags', '')
-        if tags:
-            tags_list = [t.strip() for t in tags.split(',') if t.strip()]
-            if tags_list:
-                parts.append(f"Tags: {', '.join(tags_list)}")
+    vendor = (product_data.get('vendor') or '').strip()
+    if vendor:
+        parts.append(f"Brand: {vendor}")
 
-        description = product_data.get('body_html', '') or product_data.get('description', '')
+    # Named variant options from the top-level options array — deduplicated
+    # and labeled (e.g. "Color: Red, Blue, Green" / "Size: S, M, L").
+    # This is more informative than iterating individual variant option1/2/3.
+    for opt in product_data.get('options', []):
+        name = opt.get('name', '').strip()
+        values = [
+            v.strip() for v in opt.get('values', [])
+            if v.strip() and v.strip().lower() != 'default title'
+        ]
+        if name and values and name.lower() != 'title':
+            parts.append(f"{name}: {', '.join(values)}")
+
+    tags = product_data.get('tags', '')
+    if tags:
+        tags_list = [t.strip() for t in tags.split(',') if t.strip()]
+        if tags_list:
+            parts.append(f"Tags: {', '.join(tags_list)}")
+
+    description = product_data.get('body_html', '') or product_data.get('description', '')
+    if description:
+        import html as html_module
+        description = re.sub(r'<[^>]+>', '', description)
+        description = html_module.unescape(description).strip()
         if description:
-            import html as html_module
-            description = re.sub(r'<[^>]+>', '', description)
-            description = html_module.unescape(description).strip()
-            if description:
-                parts.append(f"Description: {description[:1000]}")
+            parts.append(f"Description: {description[:1000]}")
 
-        combined_text = "\n".join(parts)
-        if len(combined_text) > 20000:
-            combined_text = combined_text[:20000]
+    combined_text = "\n".join(parts)
+    if len(combined_text) > 20000:
+        combined_text = combined_text[:20000]
 
-        return combined_text
+    return combined_text
 
 
 # Singleton instance

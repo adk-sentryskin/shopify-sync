@@ -27,7 +27,15 @@ BACKOFF_BASE_SECONDS = 0.5
 _PRE_SEND_ERRORS = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
 
 
-async def _send_with_retry(send, method: str, url: str, idempotent: bool):
+async def _send_with_retry(
+    send,
+    method: str,
+    url: str,
+    idempotent: bool,
+    *,
+    max_attempts: int = MAX_ATTEMPTS,
+    backoff_base: float = BACKOFF_BASE_SECONDS,
+):
     """
     Run `send` (a zero-arg coroutine factory) with bounded exponential backoff.
 
@@ -39,22 +47,53 @@ async def _send_with_retry(send, method: str, url: str, idempotent: bool):
     """
     retryable = httpx.TransportError if idempotent else _PRE_SEND_ERRORS
 
-    for attempt in range(1, MAX_ATTEMPTS + 1):
+    for attempt in range(1, max_attempts + 1):
         try:
             return await send()
         except retryable as exc:
-            if attempt == MAX_ATTEMPTS:
+            if attempt == max_attempts:
                 logger.error(
                     "[Shopify] %s %s failed after %d attempts: %s",
-                    method, url, MAX_ATTEMPTS, type(exc).__name__,
+                    method, url, max_attempts, type(exc).__name__,
                 )
                 raise
-            delay = BACKOFF_BASE_SECONDS * (2 ** (attempt - 1))
+            delay = backoff_base * (2 ** (attempt - 1))
             logger.warning(
                 "[Shopify] %s %s attempt %d/%d failed (%s); retrying in %.1fs",
-                method, url, attempt, MAX_ATTEMPTS, type(exc).__name__, delay,
+                method, url, attempt, max_attempts, type(exc).__name__, delay,
             )
             await asyncio.sleep(delay)
+
+
+async def fetch_product(
+    shop_domain: str,
+    access_token: str,
+    product_id: int,
+    *,
+    timeout: float,  # noqa: ASYNC109 — httpx per-phase timeout; caller also bounds the whole call
+    transport: Optional[httpx.AsyncBaseTransport] = None,
+) -> Optional[Dict]:
+    """GET products/{id}.json — the product's current state, or None on 404.
+
+    Used by the products/* webhooks, which must answer Shopify within 5s, so
+    the caller passes a tight `timeout` (every httpx phase gets it) and retry
+    is limited to one quick replay of a pre-send/transport failure. Any other
+    failure (timeout, 429, 5xx) raises; the caller falls back to the
+    delivered payload. `transport` is a test seam.
+    """
+    shop_domain = sanitize_shop_domain(shop_domain)
+    url = f"https://{shop_domain}/admin/api/{settings.SHOPIFY_API_VERSION}/products/{int(product_id)}.json"
+    headers = {"X-Shopify-Access-Token": access_token}
+
+    async with httpx.AsyncClient(timeout=httpx.Timeout(timeout), transport=transport) as client:
+        response = await _send_with_retry(
+            lambda: client.get(url, headers=headers), "GET", url, idempotent=True,
+            max_attempts=2, backoff_base=0.1,
+        )
+    if response.status_code == 404:
+        return None
+    response.raise_for_status()
+    return response.json().get("product")
 
 
 class ShopifyOAuth:
@@ -151,7 +190,9 @@ class ShopifyOAuth:
         payload = {
             "client_id": self.api_key,
             "client_secret": self.api_secret,
-            "code": code
+            "code": code,
+            # Expiring offline token + rotating refresh token (Shopify, Jan 1 2027).
+            "expiring": "1",
         }
 
         async with httpx.AsyncClient(timeout=SHOPIFY_TIMEOUT) as client:
