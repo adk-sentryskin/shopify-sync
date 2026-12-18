@@ -176,7 +176,7 @@ def test_every_delivery_route_bypasses_api_key_auth():
 
 
 def _found_store(db):
-    store = MagicMock(id=1, merchant_id="m1", shop_domain="unknown-shop.myshopify.com", is_active=1)
+    store = MagicMock(id=1, merchant_id="m1", shop_domain="unknown-shop.myshopify.com", is_active=1, needs_reauth=0)
     db.query.return_value.filter.return_value.first.return_value = store
     return store
 

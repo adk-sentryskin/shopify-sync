@@ -423,7 +423,11 @@ def _uninstall_work(triggered_at: Optional[datetime]) -> Callable[[Session, Shop
     def work(db: Session, store: ShopifyStore, payload: dict) -> dict:
         # A delayed/retried uninstall must not undo a reinstall that happened
         # after it: OAuth sets a fresh token (bumping updated_at) and is_active.
-        if triggered_at and store.is_active == 1 and store.updated_at and store.updated_at > triggered_at:
+        # A reinstall always clears needs_reauth; a refresh Shopify rejected
+        # after the uninstall sets it (and bumps updated_at too), so that
+        # store is not reinstalled and the uninstall must still apply.
+        if (triggered_at and store.is_active == 1 and not store.needs_reauth
+                and store.updated_at and store.updated_at > triggered_at):
             logger.warning(f"[Uninstalled] {store.merchant_id}: store changed at {store.updated_at.isoformat()}, "
                            f"after this uninstall ({triggered_at.isoformat()}); treating as reinstalled, ignored")
             return {"status": "ignored", "reason": "reinstalled_since", "merchant_id": store.merchant_id}

@@ -229,3 +229,26 @@ def test_product_row_scoped_to_tenant_after_redact_not_other_shops(app_client, c
     assert load_product(pb).is_deleted == 0
     with SessionLocal() as db:
         assert db.query(Product).filter(Product.merchant_id == b.merchant_id, Product.is_deleted == 0).count() == 1
+
+
+def test_uninstall_is_applied_after_a_post_uninstall_refresh_was_rejected(app_client, ctx, shopify):
+    """Uninstall at T revokes the tokens. A request after T finds the token in
+    its refresh window, Shopify rejects the refresh, and needs_reauth=1 is
+    written, which bumps updated_at past T. The (delayed or retried)
+    app/uninstalled delivery must still deactivate the store: only a
+    reinstall, not a failed refresh, makes a later updated_at meaningful."""
+    store = make_token_store(ctx, token="shpat_x", expires_in=timedelta(minutes=5), refresh_token="shprt_x")
+    uninstalled_at = datetime.now(UTC) - timedelta(seconds=30)
+    shopify.token_responses = [(401, {"error": "invalid_grant"})]
+    r = app_client.get("/api/products/count", headers={**API_HEADERS, "X-Merchant-Id": store.merchant_id})
+    assert r.status_code == 409
+    assert load_store(store.id).updated_at > uninstalled_at
+
+    body, headers = signed_delivery({"id": 1}, store.shop_domain, "app/uninstalled")
+    headers["X-Shopify-Triggered-At"] = uninstalled_at.isoformat()
+    r = app_client.post("/api/webhooks/app/uninstalled", content=body, headers=headers)
+
+    assert r.status_code == 200, r.text
+    assert r.json().get("reason") != "reinstalled_since"
+    s = load_store(store.id)
+    assert s.is_active == 0 and s._access_token is None and s._refresh_token is None
