@@ -59,3 +59,17 @@ def test_bulk_sync_does_not_revive_a_product_deleted_in_shopify(store, ctx):
         db.commit()
     _sync(store, [product_payload(pid, updated_at=T1)])
     assert load_product(pid).is_deleted == 1
+
+
+def test_bulk_sync_never_overwrites_a_newer_webhook_write(store, ctx):
+    """Reconciliation fetches the whole catalog, then writes it. A webhook
+    that landed in between stored a newer state; the older snapshot must
+    not overwrite it."""
+    pid = ctx.product_id()
+    seed_product(store, product_payload(pid, updated_at=T2, price="20.00"), None)
+
+    _sync(store, [product_payload(pid, updated_at=T1, price="10.00")])
+
+    p = load_product(pid)
+    assert p.raw_data["variants"][0]["price"] == "20.00"
+    assert p.shopify_updated_at.isoformat().startswith("2026-12-01T15:05")

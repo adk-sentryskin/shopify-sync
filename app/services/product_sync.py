@@ -351,7 +351,7 @@ def _sync_products_individually(
     and one commit at a time, so a single bad product can't cost the page."""
     for row in rows:
         try:
-            _execute_upsert(db, [row], revive_redacted=True)
+            _execute_upsert(db, [row], only_if_not_older=True, revive_redacted=True)
             db.commit()
             stats['synced_count'] += 1
             if row['shopify_product_id'] in existing_ids:
@@ -430,8 +430,11 @@ def sync_products(db: Session, merchant: ShopifyStore, products_data: List[dict]
     if not writable_rows:
         return stats
 
+    # only_if_not_older: a page is a snapshot. Reconciliation fetches the
+    # whole catalog before writing, and a products/* webhook may have stored
+    # a newer state meanwhile; an older snapshot must not overwrite it.
     try:
-        _execute_upsert(db, writable_rows, revive_redacted=True)
+        _execute_upsert(db, writable_rows, only_if_not_older=True, revive_redacted=True)
         db.commit()
     except Exception as e:
         db.rollback()
