@@ -132,3 +132,52 @@ def test_refresh_leaves_callers_session_uncommitted(stale_store):
         t.get_store_access_token(db, store, http_post=lambda s, p: _resp("x"))
         db.rollback()
     assert _load(stale_store).scope != "pending-caller-change"
+
+
+@pytest.fixture
+def row_lock_held(monkeypatch):
+    """Hold the store row's FOR UPDATE lock in another connection, as a worker
+    whose refresh call to Shopify is still in flight would."""
+    from sqlalchemy import text
+
+    from app.database import engine
+
+    monkeypatch.setattr(t, "LOCK_TIMEOUT", "200ms")
+    conns = []
+
+    def hold(store_id):
+        conn = engine.connect()
+        conns.append(conn)
+        conn.execute(text("SELECT id FROM shopify_sync.shopify_stores WHERE id = :i FOR UPDATE"), {"i": store_id})
+
+    yield hold
+    for c in conns:
+        c.rollback()
+        c.close()
+
+
+def test_lock_wait_timeout_returns_still_valid_token(stale_store, row_lock_held):
+    row_lock_held(stale_store)
+    store = _load(stale_store)
+    called = []
+    tok = t.get_store_access_token(None, store, http_post=lambda *a: called.append(a))
+    assert tok == "shpat_old" and called == []
+
+
+def test_lock_wait_timeout_on_expired_token_is_refresh_unavailable(stale_store, row_lock_held):
+    with SessionLocal() as db:
+        db.get(ShopifyStore, stale_store).access_token_expires_at = datetime.now(UTC) - timedelta(minutes=1)
+        db.commit()
+    row_lock_held(stale_store)
+    with pytest.raises(t.TokenRefreshUnavailable):
+        t.get_store_access_token(None, _load(stale_store), http_post=lambda *a: pytest.fail("no refresh"))
+
+
+@pytest.mark.anyio
+async def test_async_lock_wait_timeout_on_expired_token_is_refresh_unavailable(stale_store, row_lock_held):
+    with SessionLocal() as db:
+        db.get(ShopifyStore, stale_store).access_token_expires_at = datetime.now(UTC) - timedelta(minutes=1)
+        db.commit()
+    row_lock_held(stale_store)
+    with pytest.raises(t.TokenRefreshUnavailable):
+        await t.aget_store_access_token(None, _load(stale_store))

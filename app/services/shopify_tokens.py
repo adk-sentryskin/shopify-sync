@@ -31,6 +31,7 @@ from typing import Callable, Optional
 
 import httpx
 from sqlalchemy import text
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
 from app.config import settings
@@ -202,6 +203,27 @@ def _refresh_locked(store_id: int, *, force: bool, stale_token: Optional[str],
             raise
 
 
+def _is_lock_timeout(exc: OperationalError) -> bool:
+    return getattr(getattr(exc, "orig", None), "pgcode", None) == "55P03"  # lock_not_available
+
+
+def _token_while_locked_out(store: ShopifyStore, token: str, *, force: bool, now: datetime,
+                            exc: OperationalError) -> str:
+    """Another worker held the row lock past LOCK_TIMEOUT (its refresh call to
+    Shopify can take up to TOKEN_HTTP_TIMEOUT, longer than the lock wait).
+    Same contract as a transient refresh failure: the current token if it is
+    still valid, else TokenRefreshUnavailable (503), never a raw DB error."""
+    if not _is_lock_timeout(exc):
+        raise exc
+    exp = store.access_token_expires_at
+    if exp is not None and exp.tzinfo is None:
+        exp = exp.replace(tzinfo=UTC)
+    logger.warning("[Tokens] Refresh lock busy for store id %s; another worker is refreshing", store.id)
+    if not force and exp is not None and exp > now:
+        return token
+    raise TokenRefreshUnavailable(f"Token refresh in progress for store id {store.id}") from exc
+
+
 def _default_session_factory() -> Session:
     from app.database import SessionLocal
     return SessionLocal()
@@ -239,12 +261,15 @@ def get_store_access_token(db: Optional[Session], store: ShopifyStore, *, force_
         if exp is not None and exp > now_value:
             return token
         raise TokenRefreshUnavailable(f"Token for {store.merchant_id} expired; refresh not allowed here")
-    return _refresh_locked(
-        store.id, force=force_refresh, stale_token=token if force_refresh else None,
-        session_factory=session_factory or _default_session_factory,
-        http_post=http_post or post_token_request,
-        now_fn=(lambda: now) if now else _now,
-    )
+    try:
+        return _refresh_locked(
+            store.id, force=force_refresh, stale_token=token if force_refresh else None,
+            session_factory=session_factory or _default_session_factory,
+            http_post=http_post or post_token_request,
+            now_fn=(lambda: now) if now else _now,
+        )
+    except OperationalError as e:
+        return _token_while_locked_out(store, token, force=force_refresh, now=now_value, exc=e)
 
 
 async def aget_store_access_token(db: Optional[Session], store: ShopifyStore, *, force_refresh: bool = False) -> str:
@@ -256,15 +281,19 @@ async def aget_store_access_token(db: Optional[Session], store: ShopifyStore, *,
         raise MissingAccessToken(f"No access token for store {store.merchant_id}")
     if store.needs_reauth:
         raise TokenNeedsReauth(f"Store {store.merchant_id} must reconnect")
-    if not force_refresh and not needs_refresh(store, _now()):
+    now = _now()
+    if not force_refresh and not needs_refresh(store, now):
         return token
     if not store.refresh_token:
         return token
-    return await asyncio.to_thread(
-        _refresh_locked, store.id, force=force_refresh,
-        stale_token=token if force_refresh else None,
-        session_factory=_default_session_factory, http_post=post_token_request,
-    )
+    try:
+        return await asyncio.to_thread(
+            _refresh_locked, store.id, force=force_refresh,
+            stale_token=token if force_refresh else None,
+            session_factory=_default_session_factory, http_post=post_token_request,
+        )
+    except OperationalError as e:
+        return _token_while_locked_out(store, token, force=force_refresh, now=now, exc=e)
 
 
 def exchange_for_expiring_token(shop_domain: str, non_expiring_token: str,
