@@ -259,6 +259,11 @@ def _prepare_product_rows(
         row['merchant_id'] = merchant.merchant_id
         # None is meaningful here — see _execute_upsert's COALESCE.
         row['embedding'] = embeddings_map.get(product_id)
+        if row['embedding'] is not None:
+            # The webhook path's embedding_text_hash describes the vector it
+            # wrote; this one replaces that vector, so drop the hash (NULL =
+            # compare against raw_data, written in the same statement).
+            row['embedding_text_hash'] = None
         rows_by_id[product_id] = row
 
     return list(rows_by_id.values()), skipped

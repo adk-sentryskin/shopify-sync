@@ -5,9 +5,9 @@ import pytest
 
 from app.database import SessionLocal
 from app.models import ShopifyStore
-from app.services import product_sync
+from app.services import product_sync, product_webhooks
 
-from .conftest import load_product, post_webhook, product_payload, seed_product, vec
+from .conftest import as_floats, load_product, post_webhook, product_payload, seed_product, vec
 
 pytestmark = pytest.mark.db
 
@@ -73,3 +73,27 @@ def test_bulk_sync_never_overwrites_a_newer_webhook_write(store, ctx):
     p = load_product(pid)
     assert p.raw_data["variants"][0]["price"] == "20.00"
     assert p.shopify_updated_at.isoformat().startswith("2026-12-01T15:05")
+
+
+def test_bulk_sync_new_vector_invalidates_stored_text_hash(store, ctx, fake_embedder, prepare_text):
+    """A bulk sync that replaces the vector must not leave the webhook's
+    embedding_text_hash claiming the vector describes the old text, or a
+    later revert to that text would skip re-embedding and keep a wrong vector."""
+    pid = ctx.product_id()
+    a = product_payload(pid, updated_at=T1, title="Alpha Widget")
+    seed_product(store, a, vec(0.1))
+    with SessionLocal() as db:
+        db.execute(product_sync.Product.__table__.update()
+                   .where(product_sync.Product.__table__.c.shopify_product_id == pid)
+                   .values(embedding_text_hash=product_webhooks.text_hash(prepare_text(a))))
+        db.commit()
+
+    fake_embedder.value = 0.9
+    _sync(store, [product_payload(pid, updated_at=T2, title="Beta Widget")])
+    p = load_product(pid)
+    assert as_floats(p.embedding)[0] == 0.9
+
+    reverted = product_payload(pid, updated_at=T2, title="Alpha Widget")
+    assert product_webhooks.embedding_needed(
+        p.raw_data, True, reverted, prepare_text, p.embedding_text_hash
+    ), "vector is for 'Beta'; reverting to 'Alpha' must re-embed"
